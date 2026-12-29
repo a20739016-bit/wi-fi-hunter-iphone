@@ -1,0 +1,49 @@
+name: NearbyHunter
+options:
+  deploymentTarget:
+    iOS: "16.0"
+packages:
+  Nearby:
+    url: https://github.com/google/nearby.git
+    revision: 57d15d4a602de38c0394baa936f1ed33c1cb240f
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  Hunter:
+    type: application
+    platform: iOS
+    sources:
+      - path: Hunter
+        excludes: [Info.plist, Hunter.entitlements, OpticalPanel.swift, StereoListener.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.nearbyhunter.prototype
+        INFOPLIST_FILE: Hunter/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Hunter/Hunter.entitlements
+        PRODUCT_NAME: Hunter
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: "0.26.2"
+        CURRENT_PROJECT_VERSION: "50"
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - package: Nearby
+        product: NearbyConnections
+  HunterTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [HunterTests]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: org.nearbyhunter.prototype.tests
+    dependencies:
+      - target: Hunter
+schemes:
+  Hunter:
+    build:
+      targets:
+        Hunter: all
+    test:
+      targets: [HunterTests]
