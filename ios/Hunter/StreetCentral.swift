@@ -39,9 +39,12 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         var failures = 0
         var gate = StreetCandidateGate()
         var blocked: Bool { gate.blocked }
-        init(_ peripheral: CBPeripheral, first: TimeInterval) {
+        init(_ peripheral: CBPeripheral, first: TimeInterval, publicSearch: Bool) {
             self.peripheral = peripheral
-            window = StreetAttemptWindow(first: first)
+            // A Xiaomi may arrive well after local publication has started.
+            // Give the outgoing path a short head start even in that case.
+            window = publicSearch ? StreetAttemptWindow(first: first, jitter: Double.random(in: 0...0.25))
+                                  : StreetAttemptWindow(first: first)
         }
     }
 
@@ -299,7 +302,7 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         case .poweredOn:
             guard !scanRequested, !locked else { return }
             health = StreetScanHealth(start: now)
-            probeWindow.arm(at: now)
+            probeWindow.arm(at: now, startingSearch: recoveryService == nil && !background)
             scan(central)
             startPulse()
             if central.isScanning { confirmScan() }
@@ -368,7 +371,7 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
                 guard let oldest = idle.min(by: { $0.seen < $1.seen }) else { return }
                 candidates[oldest.peripheral.identifier] = nil
             }
-            candidate = Candidate(peripheral, first: time)
+            candidate = Candidate(peripheral, first: time, publicSearch: recoveryService == nil)
             candidates[peripheral.identifier] = candidate
         }
         candidate.window.observe(time)

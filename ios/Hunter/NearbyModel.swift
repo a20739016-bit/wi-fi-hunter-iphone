@@ -55,18 +55,14 @@ final class NearbyModel: NSObject, ObservableObject {
     var backgroundEnabled: Bool { bluetoothOnly && backgroundSearch }
     @Published private(set) var checkingPair = false
     private var searchMode = "не запускался"
-    private var startup: StreetStartup = .simultaneous
     var waitingHint: String {
         if checkingPair && street != nil {
             if let progress = diagnostics.pairProgress { return progress }
-            if startup == .androidDirect {
-                return "Ищу сигнал Android. На Xiaomi откройте «Проверить два телефона» → «Опубликовать и искать». Проверьте, что публикация идёт."
-            }
             if discoverySince.isFinite && elapsed - discoverySince >= 15 {
-                return "Сигнал пока не получен. Для пары с Xiaomi оставьте публикацию на Android. На iPhone нажмите «Стоп» → «Проверить два телефона» → «Проверить с Android»."
+                return "Проверьте Bluetooth на обоих телефонах. Оставьте оба приложения открытыми. Поиск продолжается автоматически."
             }
         }
-        if checkingPair { return "На втором телефоне нажмите «Проверить два телефона» и подтвердите публикацию. Оставьте оба приложения открытыми." }
+        if checkingPair { return "На втором телефоне нажмите «Проверить два телефона» → «Опубликовать и искать». Оставьте оба приложения открытыми." }
         return backgroundEnabled
             ? "Ищем и при заблокированном экране. В фоне iOS может обнаруживать людей медленнее. Для подтверждения откройте приложение."
             : "Для поиска оставьте приложение открытым. Здесь появятся совпадения."
@@ -210,9 +206,9 @@ final class NearbyModel: NSObject, ObservableObject {
         if diagnostics.reasons[.clock, default: 0] > 0 || diagnostics.reasons[.expired, default: 0] > 0 {
             return "Проверьте автоматическую дату и время на обоих телефонах. Найдены карточки с неподходящим сроком действия."
         }
-        if checkingPair { return "Проверьте Bluetooth и доступ к нему на обоих телефонах. " + waitingHint }
+        if checkingPair { return waitingHint }
         if street != nil {
-            return "На обоих телефонах включите Bluetooth, разрешите к нему доступ и нажмите «Подтвердить и искать» в режиме «Только Bluetooth». " + waitingHint
+            return "Проверьте разрешение на Bluetooth и запустите поиск на обоих телефонах. " + waitingHint
         }
         return "Пока нет карточек. Оставьте поиск открытым. " + networkHint
     }
@@ -347,14 +343,13 @@ final class NearbyModel: NSObject, ObservableObject {
 
     // Called only by the explicit publication action in the pair check alert.
     // Do not change the user's draft, preferences or consent for a real request.
-    func publishPairCheck(androidDirect: Bool = false) { beginSearch(pairCheck: true, androidDirect: androidDirect) }
+    func publishPairCheck() { beginSearch(pairCheck: true) }
 
-    private func beginSearch(pairCheck: Bool, androidDirect: Bool = false) {
+    private func beginSearch(pairCheck: Bool) {
         guard !running else { return }
         let useBluetooth = pairCheck || bluetoothOnly
-        startup = pairCheck ? (androidDirect ? .androidDirect : .checkPair) : .simultaneous
-        searchMode = pairCheck ? (androidDirect ? "проверка с Android" : "проверка двух телефонов")
-                               : (useBluetooth ? "запрос по Bluetooth" : "запрос Nearby")
+        searchMode = pairCheck ? "проверка двух телефонов · автоматический Bluetooth"
+                               : (useBluetooth ? "запрос · автоматический Bluetooth" : "запрос Nearby")
         diagnostics.begin(bluetoothOnly: useBluetooth)
         preparationReport = useBluetooth ? "Только Bluetooth · Запускаем публикацию и поиск" : "Проверка сети ещё не выполнена"
         let now = Int64(Date().timeIntervalSince1970 / 60)
@@ -646,7 +641,7 @@ private extension NearbyModel {
 
     func startStreet(_ run: DualSearch) {
         guard hasLivePublication else { fail("Срок карточки истёк. Начните поиск заново."); return }
-        let transport = StreetRadio(run.nonce, startup: startup)
+        let transport = StreetRadio(run.nonce)
         restoredLinks = 0
         street = transport
         transport.canContinueSearch = { [weak self] in

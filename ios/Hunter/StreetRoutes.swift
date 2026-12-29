@@ -1,17 +1,27 @@
 import Foundation
 
-/// Both directions carry public cards. During a pair check, give a nearby
-/// Android advertiser a head start so two GATT clients need not race. Never
-/// delay a background search or reuse this policy for session recovery.
-enum StreetStartup {
-    case simultaneous, checkPair, androidDirect
+/// Only public discovery competes for two directions. A phone already
+/// advertising can receive our card on the first outgoing GATT link.
+/// Stagger two scanning iPhones so one starts advertising first.
+struct StreetAutomaticDiscovery {
+    private let limit: TimeInterval
+    private(set) var deadline: TimeInterval
 
-    func publicationDelay(background: Bool, scannerFailed: Bool) -> TimeInterval? {
-        switch self {
-        case .simultaneous: return 0
-        case .androidDirect: return nil
-        case .checkPair: return background || scannerFailed ? 0 : 4
-        }
+    init(start: TimeInterval, stagger: TimeInterval = Double.random(in: 0...1.5)) {
+        limit = start + 9
+        deadline = start + 3 + min(1.5, max(0, stagger))
+    }
+
+    /// Only a real connection attempt earns a grace period. Repeated
+    /// advertisements or new candidates cannot push the hard limit out.
+    mutating func connecting(at time: TimeInterval) {
+        guard time < deadline else { return }
+        deadline = limit
+    }
+
+    func remaining(at time: TimeInterval, background: Bool, scannerUnavailable: Bool) -> TimeInterval {
+        if background || scannerUnavailable { return 0 }
+        return max(0, deadline - time)
     }
 }
 
@@ -147,9 +157,9 @@ struct StreetForegroundProbe {
     private var until = -TimeInterval.infinity
     private var cooldown = -TimeInterval.infinity
 
-    mutating func arm(at now: TimeInterval) {
+    mutating func arm(at now: TimeInterval, startingSearch: Bool = false) {
         until = -.infinity
-        next = max(cooldown, now + 8)
+        next = max(cooldown, now + (startingSearch ? 2 : 8))
     }
 
     mutating func observe(_ now: TimeInterval, foreground: Bool, publicSearch: Bool, idle: Bool) -> Bool {

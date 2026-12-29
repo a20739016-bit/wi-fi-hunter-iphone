@@ -2,6 +2,24 @@ import XCTest
 @testable import Hunter
 
 final class DiscoveryDiagnosticsTests: XCTestCase {
+    func testAutomaticBluetoothGuidanceForBothStartupOrders() {
+        for firstRole in [DiscoveryDiagnostics.Event.scanning, .published] {
+            let d = DiscoveryDiagnostics(clock: { 0 })
+            d.begin(bluetoothOnly: true)
+            d.record(.starting)
+            d.record(firstRole)
+            d.record(.active)
+            XCTAssertTrue(d.report.contains("автоматически по Bluetooth"))
+            XCTAssertFalse(d.report.contains("Android"))
+            XCTAssertFalse(d.report.contains("Wi-Fi"))
+            XCTAssertNil(d.pairProgress)
+            XCTAssertNil(d.counts[.localConsent])
+            d.begin()
+            XCTAssertFalse(d.report.contains("автоматически по Bluetooth"))
+            XCTAssertTrue(d.report.contains("Wi-Fi"))
+        }
+    }
+
     func testPairProgressOnlyReportsCompletedSteps() {
         let d = DiscoveryDiagnostics(clock: { 0 })
         d.begin(bluetoothOnly: true)

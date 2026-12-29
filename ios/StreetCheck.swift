@@ -5,6 +5,22 @@ import CryptoKit
 @main
 enum StreetCheck {
     static func main() throws {
+        // Check the production startup deadlines before running the native
+        // link transcript. Timings are synthetic and do not require a radio.
+        for stagger in [0.0, 0.75, 1.5] {
+            for otherStart in [-60.0, 0, 2.5, 5, 60] {
+                var plan = StreetAutomaticDiscovery(start: 0, stagger: stagger)
+                let first = max(0, otherStart) + 0.5
+                let fallback = plan.deadline
+                plan.connecting(at: first)
+                plan.connecting(at: first + 1)
+                precondition(plan.deadline == (first < fallback ? 9 : fallback))
+                precondition(plan.remaining(at: 0, background: true, scannerUnavailable: false) == 0)
+                precondition(plan.remaining(at: 0, background: false, scannerUnavailable: true) == 0)
+                precondition(plan.remaining(at: 9, background: false, scannerUnavailable: false) == 0)
+            }
+        }
+        print("PASS automatic BLE startup - 15 simulated schedules, bounded fallback, background and scanner failure")
         let lines = try String(contentsOfFile: "StreetFixture.txt", encoding: .utf8).split(separator: "\n")
         var fields: [String: String] = [:]
         for line in lines where line.first != "#" {
