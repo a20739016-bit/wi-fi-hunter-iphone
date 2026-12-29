@@ -163,6 +163,7 @@ final class DiscoveryDiagnostics {
     enum Event: String {
         case signal, bleAttempt, bleConnected, bleService, bleRestart, blePaused, bleResumed
         case bleServiceRediscovery, bleSubscriptionFailed
+        case bleInbound, bleOutbound, blePreviewReceived, bleRouteSelected, bleEarlyWrite, bleProbe
         case bleBackground, bleForeground, bleBackgroundDiscovery
         case bleServiceRetry, bleServiceRegistered, blePublicationRestart, blePublicationPaused, blePublicationResumed
         case published, scanning, publicationFailed, discoveryFailed, checking, waitingPermission
@@ -210,6 +211,19 @@ final class DiscoveryDiagnostics {
         counts[event, default: 0] += 1
         if events.count == 64 { events.removeFirst() }
         events.append("+" + String(Int(max(0, clock() - since) * 1000)) + "ms " + event.rawValue + (code.map { " code=\($0)" } ?? ""))
+    }
+    var pairProgress: String? {
+        guard bluetoothOnly, counts[.accepted] == nil else { return nil }
+        if let reason = reasons.keys.sorted(by: { $0.rawValue < $1.rawValue }).first {
+            return "Карточка отклонена. " + reason.label
+        }
+        if counts[.blePreviewReceived] != nil && counts[.bleRouteSelected] == nil {
+            return "Карточка получена. Согласуем общий канал Bluetooth."
+        }
+        if counts[.subscribed] != nil || counts[.signal] != nil || lastServiceEvent != nil {
+            return discoverySummary
+        }
+        return nil
     }
     var discoverySummary: String {
         let found = counts[.found, default: 0]

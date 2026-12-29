@@ -3,7 +3,75 @@ import XCTest
 import Foundation
 
 final class StreetRoutesTests: XCTestCase {
+    func testPairCheckStartsScanningBeforeAdvertisingButNeverWaitsInBackground() {
+        XCTAssertEqual(StreetStartup.checkPair.publicationDelay(background: false, scannerFailed: false), 4)
+        XCTAssertEqual(StreetStartup.checkPair.publicationDelay(background: true, scannerFailed: false), 0)
+        XCTAssertEqual(StreetStartup.checkPair.publicationDelay(background: false, scannerFailed: true), 0)
+        XCTAssertEqual(StreetStartup.simultaneous.publicationDelay(background: false, scannerFailed: false), 0)
+    }
+
+    func testDirectCheckNeverOpensACompetingGattServer() {
+        for background in [false, true] {
+            for failed in [false, true] {
+                XCTAssertNil(StreetStartup.androidDirect.publicationDelay(background: background, scannerFailed: failed))
+            }
+        }
+    }
+
     let a = Data([1]), b = Data([2])
+
+    func testForegroundProbeIsBoundedAndCannotRunDuringPrivateRecovery() {
+        var probe = StreetForegroundProbe()
+        probe.arm(at: 100)
+        func running(_ t: TimeInterval) -> Bool {
+            probe.observe(t, foreground: true, publicSearch: true, idle: true)
+        }
+        XCTAssertFalse(running(107.99))
+        XCTAssertTrue(running(108))
+        XCTAssertTrue(running(115.99))
+        XCTAssertFalse(running(116))
+        XCTAssertFalse(running(167.99))
+        XCTAssertTrue(running(168))
+        XCTAssertFalse(probe.observe(169, foreground: false, publicSearch: true, idle: true))
+        probe.arm(at: 175)
+        XCTAssertFalse(running(183))
+        XCTAssertTrue(running(228))
+        XCTAssertFalse(probe.observe(229, foreground: true, publicSearch: false, idle: true))
+        XCTAssertFalse(probe.observe(300, foreground: true, publicSearch: false, idle: true))
+        XCTAssertFalse(probe.observe(310, foreground: true, publicSearch: true, idle: false))
+        XCTAssertFalse(running(317.99))
+        XCTAssertTrue(running(318))
+    }
+
+    func testProbeRequiresTheExactServiceBeforeRetainingAPeer() {
+        let target = UUID(), unrelated = UUID()
+        XCTAssertFalse(StreetForegroundProbe.matches(target, advertised: nil, overflow: nil, serviceData: nil))
+        XCTAssertFalse(StreetForegroundProbe.matches(target, advertised: [unrelated], overflow: [unrelated],
+                                                     serviceData: [unrelated: Data(target.uuidString.utf8)]))
+        XCTAssertTrue(StreetForegroundProbe.matches(target, advertised: [unrelated, target], overflow: nil, serviceData: nil))
+        XCTAssertTrue(StreetForegroundProbe.matches(target, advertised: nil, overflow: [target], serviceData: nil))
+        XCTAssertTrue(StreetForegroundProbe.matches(target, advertised: nil, overflow: nil, serviceData: [target: Data()]))
+    }
+
+    func testSingleForegroundSignalRetriesOneEarlyConnectionFailureWithBackoff() {
+        var window = StreetAttemptWindow(first: 0, jitter: 0)
+        window.observe(0)
+        window.attempted(0)
+        window.deferUntil(0.5, delay: 2, earlyBackgroundFailure: true, waitingForDisconnect: true)
+        XCTAssertFalse(window.ready(2.5))
+        XCTAssertTrue(window.disconnected(2.6))
+        XCTAssertTrue(window.ready(2.6))
+        window.attempted(2.6)
+        window.deferUntil(3, delay: 2, earlyBackgroundFailure: true)
+        XCTAssertFalse(window.ready(5))
+        window.observe(5.1)
+        XCTAssertTrue(window.ready(5.1))
+        window.attempted(5.1)
+        window.deferUntil(5.2, delay: 2, earlyBackgroundFailure: true)
+        XCTAssertFalse(window.ready(7.19))
+        XCTAssertTrue(window.ready(7.2))
+        XCTAssertFalse(window.ready(11.2))
+    }
 
     func testInvalidatedServiceCanBeRediscoveredOnlyOnceBeforeSubscription() {
         let cached = NSObject(), fresh = NSObject()

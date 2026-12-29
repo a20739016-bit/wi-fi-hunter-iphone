@@ -47,6 +47,7 @@ final class StreetPeripheral: NSObject, CBPeripheralManagerDelegate {
     private var manager: CBPeripheralManager?
     private var tx: CBMutableCharacteristic?
     private var peers = StreetSubscriptions<Peer>()
+    private var commitments = StreetPendingCommitments<CBATTRequest>()
     private var pending: [String] = [] // One entry per nonempty FIFO, round robin.
     private let notifications = StreetNotificationGate()
     private var locked = false
@@ -97,6 +98,7 @@ final class StreetPeripheral: NSObject, CBPeripheralManagerDelegate {
         manager = nil
         phase = .stopped
         old?.delegate = nil
+        rejectPendingWrites(old)
         if let old, old.state == .poweredOn {
             old.stopAdvertising()
             old.removeAllServices()
@@ -106,6 +108,12 @@ final class StreetPeripheral: NSObject, CBPeripheralManagerDelegate {
         pending.removeAll()
         notifications.cancel()
         locked = false
+    }
+
+    private func rejectPendingWrites(_ peripheral: CBPeripheralManager?) {
+        let held = commitments.drain()
+        guard let peripheral, peripheral.state == .poweredOn else { return }
+        for item in held { peripheral.respond(to: item.request, withResult: .insufficientAuthorization) }
     }
 
     private func fail(_ message: String) {
@@ -121,7 +129,10 @@ final class StreetPeripheral: NSObject, CBPeripheralManagerDelegate {
     /// a dropped channel. Core Bluetooth does not let a peripheral disconnect a central.
     func drop(_ id: String) {
         dispatchPrecondition(condition: .onQueue(.main))
-        peers.remove(id)?.inbound.close()
+        if let peer = peers.remove(id) {
+            commitments.retire(peer.central.identifier)
+            peer.inbound.close()
+        }
         pending.removeAll { $0 == id }
         if pending.isEmpty { notifications.cancel() }
     }
@@ -130,6 +141,7 @@ final class StreetPeripheral: NSObject, CBPeripheralManagerDelegate {
         dispatchPrecondition(condition: .onQueue(.main))
         guard phase == .ready, !locked, peers[id]?.opened == true else { return }
         locked = true
+        rejectPendingWrites(manager)
         stopPublicationWatch()
         if let manager, manager.state == .poweredOn { manager.stopAdvertising() }
         for other in peers.ids where other != id { drop(other) }
@@ -244,6 +256,7 @@ final class StreetPeripheral: NSObject, CBPeripheralManagerDelegate {
             // No stream has opened in .adding. Replace only this role. Old
             // callbacks and pending writes must not enter the new service.
             phase = .retrying
+            rejectPendingWrites(peripheral)
             stopPublicationWatch()
             onProgress(.bleServiceRetry)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak peripheral] in
@@ -346,15 +359,32 @@ final class StreetPeripheral: NSObject, CBPeripheralManagerDelegate {
             confirmPublication(peripheral)
             guard manager === peripheral, !locked else { return }
         }
-        guard let id = peers.add(central.identifier, Peer(central)) else { return }
+        let item = commitments.take(central.identifier)
+        guard commitments.canSubscribe(central.identifier),
+              let id = peers.add(central.identifier, Peer(central)), let peer = peers[id] else {
+            if let item { peripheral.respond(to: item.request, withResult: .insufficientResources) }
+            return
+        }
+        if let item {
+            // A real subscription on this manager is the only success path.
+            // Queue the first fragment before open() can deliver a later one.
+            let accepted = item.timely(at: ProcessInfo.processInfo.systemUptime) &&
+                peer.inbound.enqueue([item.frame])
+            peripheral.respond(to: item.request, withResult: accepted ? .success : .insufficientAuthorization)
+            guard manager === peripheral, peers[id] === peer else { return }
+            guard accepted else { drop(id); return }
+        }
         open(id)
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral,
                            didUnsubscribeFrom characteristic: CBCharacteristic) {
-        guard manager === peripheral, characteristic.uuid == Self.txID,
-              let id = peers.id(for: central.identifier) else { return }
-        closed(id)
+        guard manager === peripheral, characteristic.uuid == Self.txID else { return }
+        if let item = commitments.take(central.identifier) {
+            peripheral.respond(to: item.request, withResult: .insufficientAuthorization)
+        }
+        if let id = peers.id(for: central.identifier) { closed(id) }
+        commitments.unsubscribed(central.identifier)
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
@@ -365,9 +395,27 @@ final class StreetPeripheral: NSObject, CBPeripheralManagerDelegate {
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         guard manager === peripheral, let first = requests.first else { return }
         // A subscribed central may write before didStartAdvertising.
-        guard canContinue(), phase == .adding || phase == .advertising || phase == .ready,
-              let id = peers.id(for: first.central.identifier), let peer = peers[id] else {
+        guard canContinue(), phase == .adding || phase == .advertising || phase == .ready else {
             peripheral.respond(to: first, withResult: .insufficientAuthorization)
+            return
+        }
+        let central = first.central.identifier
+        guard let id = peers.id(for: central), let peer = peers[id] else {
+            // With-response writes are serialized. Never defer a batch, arbitrary
+            // payload or later fragment, and never deliver one on a timer.
+            guard !locked, requests.count == 1, first.characteristic.uuid == Self.rxID,
+                  first.offset == 0, let frame = first.value,
+                  let token = commitments.hold(first, from: central, frame: frame,
+                                               at: ProcessInfo.processInfo.systemUptime) else {
+                peripheral.respond(to: first, withResult: .insufficientAuthorization)
+                return
+            }
+            onProgress(.bleEarlyWrite)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) { [weak self, weak peripheral] in
+                guard let self, let peripheral, self.manager === peripheral,
+                      let item = self.commitments.take(central, token: token) else { return }
+                peripheral.respond(to: item.request, withResult: .insufficientAuthorization)
+            }
             return
         }
         guard peer.inbound.canAccept(requests.count) else {

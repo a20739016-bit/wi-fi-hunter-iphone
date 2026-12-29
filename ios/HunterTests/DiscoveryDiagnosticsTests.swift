@@ -2,6 +2,28 @@ import XCTest
 @testable import Hunter
 
 final class DiscoveryDiagnosticsTests: XCTestCase {
+    func testPairProgressOnlyReportsCompletedSteps() {
+        let d = DiscoveryDiagnostics(clock: { 0 })
+        d.begin(bluetoothOnly: true)
+        d.record(.bleProbe)
+        XCTAssertNil(d.pairProgress)
+        d.record(.signal)
+        XCTAssertTrue(d.pairProgress?.contains("Сигнал") == true)
+        d.record(.subscribed)
+        d.record(.bleOutbound)
+        XCTAssertTrue(d.pairProgress?.contains("ещё не получена") == true)
+        d.record(.blePreviewReceived)
+        XCTAssertTrue(d.pairProgress?.contains("Согласуем") == true)
+        d.record(.bleRouteSelected)
+        d.record(.found)
+        d.record(.accepted)
+        XCTAssertNil(d.pairProgress)
+        XCTAssertNil(d.counts[.connected])
+        d.begin(bluetoothOnly: true)
+        XCTAssertNil(d.pairProgress)
+        XCTAssertNil(d.counts[.bleOutbound])
+    }
+
     func testSubscriptionRetryReportsTheCurrentPhaseWithoutImplyingConsent() {
         let d = DiscoveryDiagnostics(clock: { 0 })
         d.begin(bluetoothOnly: true)

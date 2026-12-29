@@ -6,6 +6,9 @@ final class StreetRadio {
     private let central: StreetCentral
     private let peripheral: StreetPeripheral
     private let resumeAsPeripheral: Bool?
+    private let startup: StreetStartup
+    private var publicationStarted = false
+    private var pendingPublication: DispatchWorkItem?
     let routes: StreetRoutes
     private var running = false
     private var background = false
@@ -27,8 +30,9 @@ final class StreetRadio {
     var onFrame: (String, Data) -> Void = { _, _ in }
     var onSignal: (String, Int) -> Void = { _, _ in }
 
-    init(_ nonce: Int64) {
+    init(_ nonce: Int64, startup: StreetStartup = .simultaneous) {
         routes = StreetRoutes(nonce)
+        self.startup = startup
         resumeAsPeripheral = nil
         central = StreetCentral()
         peripheral = StreetPeripheral()
@@ -38,6 +42,7 @@ final class StreetRadio {
     // to try, but only StreetLink can authenticate the previous session.
     init(_ nonce: Int64, resumeAsPeripheral: Bool, service: UUID) {
         routes = StreetRoutes(nonce)
+        startup = .simultaneous
         self.resumeAsPeripheral = resumeAsPeripheral
         central = StreetCentral(recoveryService: service)
         peripheral = StreetPeripheral(recoveryService: service)
@@ -61,6 +66,7 @@ final class StreetRadio {
         central.setBackground(value)
         peripheral.setBackground(value)
         guard running, locked == nil else { return }
+        if value, pendingPublication != nil { beginPublication() }
         onProgress(value ? .bleBackground : .bleForeground)
         report()
     }
@@ -89,7 +95,9 @@ final class StreetRadio {
         else if active.contains("c") { scan = receivedSignal ? "сигнал получен" : "идёт" }
         else { scan = "запуск" }
         let ad: String
-        if failed.contains("p") { ad = "недоступна" }
+        if startup == .androidDirect { ad = "обмен при обнаружении Android" }
+        else if failed.contains("p") { ad = "недоступна" }
+        else if pendingPublication != nil { ad = "сначала ищем второй телефон" }
         else if let publicationStatus { ad = publicationStatus }
         else { ad = active.contains("p") ? "идёт" : "запуск" }
         let details = ["c", "p"].compactMap { errors[$0] }.joined(separator: " ")
@@ -102,11 +110,20 @@ final class StreetRadio {
         errors[side] = reason
         failed.insert(side)
         active.remove(side)
-        if resumeAsPeripheral != nil || failed.count == 2 || locked?.hasPrefix(side) == true {
+        if startup == .androidDirect || resumeAsPeripheral != nil || failed.count == 2 || locked?.hasPrefix(side) == true {
             onFailure(reason)
         } else if locked == nil {
+            if side == "c", pendingPublication != nil { beginPublication() }
             report()
         }
+    }
+    private func beginPublication() {
+        pendingPublication?.cancel()
+        pendingPublication = nil
+        guard running, locked == nil, !publicationStarted, resumeAsPeripheral != false,
+              startup != .androidDirect, permitted() else { return }
+        publicationStarted = true
+        peripheral.start()
     }
     func start() {
         guard !running else { return }
@@ -150,7 +167,16 @@ final class StreetRadio {
         central.onFrame = { [weak self] in self?.onFrame("c" + $0, $1) }
         peripheral.onFrame = { [weak self] in self?.onFrame("p" + $0, $1) }
         central.onSignal = { [weak self] in self?.onSignal("c" + $0, $1) }
-        if resumeAsPeripheral != false { peripheral.start() }
+        if resumeAsPeripheral != false,
+           let delay = startup.publicationDelay(background: background, scannerFailed: failed.contains("c")) {
+            if delay > 0 {
+                let task = DispatchWorkItem { [weak self] in self?.beginPublication() }
+                pendingPublication = task
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
+            } else {
+                beginPublication()
+            }
+        }
         if running, resumeAsPeripheral != true { central.start() }
     }
     func writeProgress(_ id: String) -> StreetWriteProgress? {
@@ -170,6 +196,8 @@ final class StreetRadio {
         if isPeripheral(id) { peripheral.drop(raw(id)) } else { central.drop(raw(id), duplicateOf: duplicateOf) }
     }
     func keepOnly(_ id: String) {
+        pendingPublication?.cancel()
+        pendingPublication = nil
         locked = id
         routes.keepOnly(id)
         onState("Только Bluetooth · На связи. Поиск и публикация остановлены.")
@@ -184,6 +212,9 @@ final class StreetRadio {
     func stop() {
         guard running else { return }
         running = false
+        pendingPublication?.cancel()
+        pendingPublication = nil
+        publicationStarted = false
         let details = ["c", "p"].compactMap { errors[$0] }.joined(separator: " ")
         onState("Только Bluetooth · Каналы остановлены." + (details.isEmpty ? "" : " " + details))
         central.stop()

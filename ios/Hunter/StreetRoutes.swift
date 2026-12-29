@@ -1,5 +1,20 @@
 import Foundation
 
+/// Both directions carry public cards. During a pair check, give a nearby
+/// Android advertiser a head start so two GATT clients need not race. Never
+/// delay a background search or reuse this policy for session recovery.
+enum StreetStartup {
+    case simultaneous, checkPair, androidDirect
+
+    func publicationDelay(background: Bool, scannerFailed: Bool) -> TimeInterval? {
+        switch self {
+        case .simultaneous: return 0
+        case .androidDirect: return nil
+        case .checkPair: return background || scannerFailed ? 0 : 4
+        }
+    }
+}
+
 /// Two simultaneous GATT subscriptions can describe the same public card.
 /// Only the smaller signed nonce selects a path. Its peer echoes the choice
 /// on that exact encrypted link. Neither consent nor chat is implied.
@@ -125,6 +140,39 @@ struct StreetServicePath<Service: AnyObject> {
     }
 }
 
+/// An optional foreground observation supplements the service-filtered scan.
+/// It must not outlive a role change, a lock, or a switch to private recovery.
+struct StreetForegroundProbe {
+    private var next = TimeInterval.infinity
+    private var until = -TimeInterval.infinity
+    private var cooldown = -TimeInterval.infinity
+
+    mutating func arm(at now: TimeInterval) {
+        until = -.infinity
+        next = max(cooldown, now + 8)
+    }
+
+    mutating func observe(_ now: TimeInterval, foreground: Bool, publicSearch: Bool, idle: Bool) -> Bool {
+        guard foreground, publicSearch, idle else {
+            arm(at: now)
+            return false
+        }
+        if now >= next {
+            until = now + 8
+            cooldown = now + 60
+            next = cooldown
+        }
+        return now < until
+    }
+
+    // A name, RSSI, or a similar UUID must never trigger a GATT connection.
+    static func matches<ID: Hashable>(_ service: ID, advertised: [ID]?, overflow: [ID]?,
+                                      serviceData: [ID: Data]?) -> Bool {
+        advertised?.contains(service) == true || overflow?.contains(service) == true ||
+            serviceData?[service] != nil
+    }
+}
+
 /// Delay only the first attempt for each new candidate, without postponing
 /// it when duplicate advertisements arrive. All times are monotonic seconds.
 struct StreetAttemptWindow {
@@ -147,14 +195,14 @@ struct StreetAttemptWindow {
         lastAttempt = time
         disconnectDeadline = nil
     }
-    mutating func deferUntil(_ time: TimeInterval, delay: TimeInterval, earlyBackgroundFailure: Bool = false,
+    mutating func deferUntil(_ time: TimeInterval, delay: TimeInterval, earlyBackgroundFailure earlyOpeningFailure: Bool = false,
                              waitingForDisconnect: Bool = false) {
         initial = false
         disconnectDeadline = nil
         retryAt = time + delay
-        // iOS may deliver just one discovery while locked. Only a failure
+        // iOS may coalesce discoveries. Only a transient opening failure
         // before subscription may reuse it once, within its ORIGINAL lifetime.
-        if earlyBackgroundFailure, !reusedSignal, lastAttempt.isFinite, lastAttempt <= time,
+        if earlyOpeningFailure, !reusedSignal, lastAttempt.isFinite, lastAttempt <= time,
            time >= seen, delay > 0, retryAt - seen <= 6 {
             reusedSignal = true
             // Cancel is asynchronous. Further advertisements must not extend

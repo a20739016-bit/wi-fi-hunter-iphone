@@ -75,6 +75,8 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var manager: CBCentralManager?
+    private var probe: CBCentralManager?
+    private var probeWindow = StreetForegroundProbe()
     private var timer: Timer?
     private var generation = 0
     private var ready = false
@@ -90,6 +92,8 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
     func setBackground(_ value: Bool) {
         guard background != value else { return }
         background = value
+        stopProbe()
+        probeWindow.arm(at: now)
         guard let central = manager, central.state == .poweredOn, scanRequested, canContinue() else { return }
         if value {
             timer?.invalidate()
@@ -142,6 +146,7 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
 
     private func tearDown() {
         generation += 1
+        stopProbe()
         timer?.invalidate()
         timer = nil
         manager?.delegate = nil
@@ -171,6 +176,7 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         dispatchPrecondition(condition: .onQueue(.main))
         guard let keep = links[id], keep.phase == .open else { return }
         locked = true
+        stopProbe()
         if let manager, manager.state == .poweredOn { manager.stopScan() }
         for link in Array(links.values) where link !== keep { close(link, notify: false) }
         candidates.removeAll()
@@ -237,7 +243,7 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         let time = now
         if link.phase == .open && time - link.opened >= 30 { candidate.failures = 0 }
         // Avoid repeated simultaneous retries when two phones start at the same time.
-        let retryOpening = openingFailure && background && !locked && link.phase != .open
+        let retryOpening = openingFailure && !locked && link.phase != .open
         candidate.window.deferUntil(time, delay: min(60, Double(2 << candidate.failures) + Double.random(in: 0...1)),
                                     earlyBackgroundFailure: retryOpening, waitingForDisconnect: awaitingDisconnect)
         candidate.failures = min(5, candidate.failures + 1)
@@ -245,7 +251,7 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         if notify && link.phase == .open { onClose(link.id) }
         // Ask Core Bluetooth to apply the remaining delay. A Swift timer
         // might not fire at all until unlock, and a second signal is optional.
-        if retryOpening, !awaitingDisconnect, let manager { connect(candidate, manager, time: time) }
+        if background, retryOpening, !awaitingDisconnect, let manager { connect(candidate, manager, time: time) }
     }
 
     private func scan(_ manager: CBCentralManager) {
@@ -255,17 +261,45 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         manager.scanForPeripherals(withServices: [recoveryService ?? Self.serviceID],
                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
     }
+
+    // Keep the main manager's hardware filter intact. A separate observer
+    // isolates late unfiltered callbacks from ordinary and private discovery.
+    private func maintainProbe(at time: TimeInterval) {
+        guard probeWindow.observe(time, foreground: !background,
+                                  publicSearch: recoveryService == nil && scanRequested && !locked,
+                                  idle: links.isEmpty) else { stopProbe(); return }
+        if probe == nil {
+            probe = CBCentralManager(delegate: self, queue: .main,
+                                     options: [CBCentralManagerOptionShowPowerAlertKey: false])
+        }
+    }
+
+    private func stopProbe() {
+        guard let observer = probe else { return }
+        probe = nil
+        observer.delegate = nil
+        if observer.state == .poweredOn, observer.isScanning { observer.stopScan() }
+    }
     private func confirmScan() {
         guard !ready else { return }
         ready = true
         onReady()
     }
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central === probe {
+            guard central.state == .poweredOn, !central.isScanning, !background, !locked,
+                  recoveryService == nil, manager?.state == .poweredOn, canContinue() else { return }
+            central.scanForPeripherals(withServices: nil,
+                                       options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+            onProgress(.bleProbe)
+            return
+        }
         guard manager === central, canContinue() else { return }
         switch central.state {
         case .poweredOn:
             guard !scanRequested, !locked else { return }
             health = StreetScanHealth(start: now)
+            probeWindow.arm(at: now)
             scan(central)
             startPulse()
             if central.isScanning { confirmScan() }
@@ -289,9 +323,28 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        guard manager === central, scanRequested, !locked, canContinue(),
+        guard scanRequested, !locked,
               (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue != false
         else { return }
+        if central === probe {
+            // Validate service data before accessing an identifier, retaining
+            // a peripheral, updating diagnostics, or initiating a connection.
+            guard !background, recoveryService == nil, links.isEmpty,
+                  StreetForegroundProbe.matches(Self.serviceID,
+                      advertised: advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID],
+                      overflow: advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID],
+                      serviceData: advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data]),
+                  let primary = manager, primary.state == .poweredOn, canContinue(),
+                  let target = primary.retrievePeripherals(withIdentifiers: [peripheral.identifier]).first,
+                  target.identifier == peripheral.identifier else { return }
+            record(primary, target, RSSI.intValue)
+            return
+        }
+        guard central === manager, canContinue() else { return }
+        record(central, peripheral, RSSI.intValue)
+    }
+
+    private func record(_ central: CBCentralManager, _ peripheral: CBPeripheral, _ strength: Int) {
         confirmScan()
         guard manager === central, !locked else { return }
         if health.signal(scanning: central.isScanning) { onProgress(.signal) }
@@ -319,7 +372,7 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
             candidates[peripheral.identifier] = candidate
         }
         candidate.window.observe(time)
-        candidate.strength = RSSI.intValue
+        candidate.strength = strength
         if background {
             onProgress(.bleBackgroundDiscovery)
             connect(candidate, central, time: time)
@@ -334,6 +387,7 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         if !locked {
             if central.isScanning { confirmScan() }
             guard manager === central, !locked else { return }
+            maintainProbe(at: time)
             switch health.step(time, scanning: central.isScanning, hasLinks: !links.isEmpty) {
             case .wait: break
             case .restart:
@@ -377,6 +431,8 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
               link(for: candidate.peripheral) == nil, canContinue() else { return }
         candidate.window.attempted(time)
         let pending = Link(candidate, now: time + delay)
+        stopProbe()
+        probeWindow.arm(at: time)
         links[pending.id] = pending
         nextConnect = time + 1
         pending.peripheral.delegate = self

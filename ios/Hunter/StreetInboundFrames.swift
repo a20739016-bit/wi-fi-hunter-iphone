@@ -1,5 +1,57 @@
 import Foundation
 
+/// Android can receive the CCCD response before Core Bluetooth dispatches
+/// didSubscribeTo on the iPhone. Only the initial commitment fragment may
+/// wait for that callback. Holding a request neither accepts it nor opens a link.
+struct StreetPendingCommitments<Request> {
+    struct Item {
+        let token = UUID()
+        let request: Request
+        let frame: Data
+        let received: TimeInterval
+
+        func timely(at time: TimeInterval) -> Bool {
+            time >= received && time < received + 0.3
+        }
+    }
+
+    private var waiting: [UUID: Item] = [:]
+    private var retired = Set<UUID>()
+
+    // Drop is local. A delayed or duplicate subscribe must not recreate the
+    // dropped route before the corresponding unsubscribe has been observed.
+    func canSubscribe(_ central: UUID) -> Bool {
+        !retired.contains(central) && retired.count < 64
+    }
+
+    mutating func hold(_ request: Request, from central: UUID, frame: Data,
+                       at time: TimeInterval) -> UUID? {
+        guard canSubscribe(central), waiting.count < 8, waiting[central] == nil,
+              frame.count == 20, frame.starts(with: [0, 0, 0, 33]),
+              let kind = frame.dropFirst(4).first, kind == 1 || kind == 9 else { return nil }
+        let item = Item(request: request, frame: frame, received: time)
+        waiting[central] = item
+        return item.token
+    }
+
+    // Take ownership before responding. An old timer cannot consume a new
+    // request even when Core Bluetooth reuses a central's identifier.
+    mutating func take(_ central: UUID, token: UUID? = nil) -> Item? {
+        if let token, waiting[central]?.token != token { return nil }
+        return waiting.removeValue(forKey: central)
+    }
+
+    mutating func retire(_ central: UUID) { retired.insert(central) }
+    mutating func unsubscribed(_ central: UUID) { retired.remove(central) }
+
+    mutating func drain() -> [Item] {
+        let items = Array(waiting.values)
+        waiting.removeAll()
+        retired.removeAll()
+        return items
+    }
+}
+
 /// Core Bluetooth can reuse the same central identifier after a disconnect.
 /// The application must see a distinct local route on every new subscription.
 struct StreetSubscriptions<Value> {

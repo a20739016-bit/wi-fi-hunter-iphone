@@ -3,6 +3,78 @@ import XCTest
 @testable import Hunter
 
 final class StreetInboundFramesTests: XCTestCase {
+    func testEarlyCommitmentWaitsForSubscriptionAndStaysFirst() throws {
+        for kind in [UInt8(1), UInt8(9)] {
+            let central = UUID()
+            let message = Data([kind]) + Data(repeating: 42, count: 32)
+            let frames = StreetFrames.split(message)
+            var pending = StreetPendingCommitments<String>()
+            let token = try XCTUnwrap(pending.hold("first", from: central, frame: frames[0], at: 2))
+            XCTAssertNil(pending.hold("duplicate", from: central, frame: frames[0], at: 2.01))
+            var queue = StreetInboundFrames()
+            XCTAssertNil(queue.next())
+            let item = try XCTUnwrap(pending.take(central))
+            XCTAssertEqual(item.request, "first")
+            XCTAssertTrue(item.timely(at: 2.299))
+            XCTAssertTrue(queue.enqueue([item.frame]))
+            XCTAssertNil(pending.take(central, token: token))
+            XCTAssertTrue(queue.beginOpen())
+            XCTAssertTrue(queue.enqueue(Array(frames.dropFirst())))
+            let decoder = StreetFrames()
+            XCTAssertNil(try decoder.accept(XCTUnwrap(queue.next())))
+            XCTAssertNil(try decoder.accept(XCTUnwrap(queue.next())))
+            XCTAssertEqual(try decoder.accept(XCTUnwrap(queue.next())), message)
+            XCTAssertNil(queue.next())
+        }
+    }
+
+    func testEarlyWriteTimeoutAndStaleTimerCannotAnswerTwice() throws {
+        let frame = StreetFrames.split(Data(repeating: 1, count: 33))[0]
+        let central = UUID()
+        var pending = StreetPendingCommitments<Int>()
+        let old = try XCTUnwrap(pending.hold(1, from: central, frame: frame, at: 5))
+        let expired = try XCTUnwrap(pending.take(central, token: old))
+        XCTAssertFalse(expired.timely(at: 5.3))
+        XCTAssertFalse(expired.timely(at: 5.7))
+        XCTAssertNil(pending.take(central))
+        let next = try XCTUnwrap(pending.hold(2, from: central, frame: frame, at: 7))
+        XCTAssertNil(pending.take(central, token: old))
+        XCTAssertEqual(pending.take(central, token: next)?.request, 2)
+        XCTAssertNil(pending.take(central, token: next))
+    }
+
+    func testDropAndUnsubscribePreventAnOldRouteOrFrameFromReturning() throws {
+        let frame = StreetFrames.split(Data(repeating: 9, count: 33))[0]
+        let central = UUID()
+        var pending = StreetPendingCommitments<Int>()
+        pending.retire(central)
+        XCTAssertFalse(pending.canSubscribe(central))
+        XCTAssertNil(pending.hold(1, from: central, frame: frame, at: 1))
+        pending.unsubscribed(central)
+        XCTAssertTrue(pending.canSubscribe(central))
+        let token = try XCTUnwrap(pending.hold(2, from: central, frame: frame, at: 2))
+        XCTAssertEqual(pending.take(central)?.request, 2)
+        pending.unsubscribed(central)
+        XCTAssertNil(pending.take(central, token: token))
+        XCTAssertNil(pending.take(central))
+    }
+
+    func testOnlyBoundedFirstCommitmentFramesMayWaitAndDrainingIsFinal() throws {
+        var pending = StreetPendingCommitments<Int>()
+        let frames = StreetFrames.split(Data(repeating: 9, count: 33))
+        for invalid in [Data(), frames[1], frames[2], Data(frames[0].prefix(19)),
+                        StreetFrames.split(Data(repeating: 1, count: 32))[0],
+                        StreetFrames.split(Data(repeating: 5, count: 33))[0]] {
+            XCTAssertNil(pending.hold(99, from: UUID(), frame: invalid, at: 3))
+        }
+        let ids = (0..<9).map { _ in UUID() }
+        for n in 0..<8 { XCTAssertNotNil(pending.hold(n, from: ids[n], frame: frames[0], at: 4)) }
+        XCTAssertNil(pending.hold(8, from: ids[8], frame: frames[0], at: 4))
+        XCTAssertEqual(pending.drain().map { $0.request }.sorted(), Array(0..<8))
+        XCTAssertTrue(pending.drain().isEmpty)
+        for id in ids { XCTAssertNil(pending.take(id)) }
+    }
+
     func testNewSubscriptionDoesNotInheritOldRouteOrQueue() throws {
         let central = UUID()
         var peers = StreetSubscriptions<StreetInboundFrames>()
