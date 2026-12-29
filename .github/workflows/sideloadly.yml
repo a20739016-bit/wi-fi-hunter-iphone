@@ -10,7 +10,7 @@ jobs:
     if: github.repository == 'a20739016-bit/wi-fi-hunter-iphone' && github.event.repository.private == false && github.ref == 'refs/heads/main'
     permissions:
       contents: write
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -20,7 +20,18 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
-          if ! command -v xcodegen >/dev/null; then HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen; fi
+          if ! command -v xcodegen >/dev/null; then
+            tool="$RUNNER_TEMP/xcodegen.zip"
+            if curl --fail --silent --show-error --location --retry 2 --retry-all-errors --max-time 60 \
+              https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o "$tool"; then
+              echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $tool" | shasum -a 256 -c -
+              unzip -q "$tool" -d "$RUNNER_TEMP"
+              export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+            else
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+            fi
+          fi
+          xcodegen --version
           bash ios/build-sideloadly.sh
       - name: Save IPA
         id: save
