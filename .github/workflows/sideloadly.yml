@@ -7,8 +7,10 @@ permissions:
   contents: read
 jobs:
   iphone:
-    if: github.repository == 'a20739016-bit/wi-fi-hunter-iphone' && github.event.repository.private == false
-    runs-on: macos-15-intel
+    if: github.repository == 'a20739016-bit/wi-fi-hunter-iphone' && github.event.repository.private == false && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -21,6 +23,8 @@ jobs:
           if ! command -v xcodegen >/dev/null; then HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen; fi
           bash ios/build-sideloadly.sh
       - name: Save IPA
+        id: save
+        continue-on-error: true
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: Hunter-Sideloadly
@@ -28,3 +32,28 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+      - name: Save private draft if artifact storage is unavailable
+        if: steps.save.outcome == 'failure' && success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          test "$(cat commit.txt)" = "$GITHUB_SHA"
+          shasum -a 256 -c SHA256SUMS.txt
+          zip -q -0 Hunter-Sideloadly.zip Hunter.ipa SHA256SUMS.txt commit.txt street-check.txt
+          file=Hunter-Sideloadly.zip
+          digest=$(shasum -a 256 "$file" | awk '{print $1}')
+          tag="iphone-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          for delay in 0 15 45; do
+            sleep "$delay"
+            if ! gh release view "$tag" --json isDraft --jq '.isDraft' | grep -qx true; then
+              gh release create "$tag" --draft --target "$GITHUB_SHA" \
+                --title "Sideloadly $GITHUB_RUN_ID" --notes "SHA-256 $digest" || continue
+            fi
+            test "$(gh release view "$tag" --json isDraft --jq '.isDraft')" = true
+            gh release upload "$tag" "$file" && exit 0
+            test "$(gh release view "$tag" --json assets --jq '.assets[0].digest')" = "sha256:$digest" && exit 0
+          done
+          exit 1
