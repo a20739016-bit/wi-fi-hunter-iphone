@@ -74,6 +74,8 @@ struct ContactBookView: View {
     @State private var query = ""
     @State private var showingEncounters = false
     @State private var clearing = false
+    @State private var confirmMap = false
+    @State private var showingMap = false
     @State private var bookError = ""
 
     private var filteredContacts: [BookContact] {
@@ -112,6 +114,27 @@ struct ContactBookView: View {
             model.bookChanged()
             reload()
         } catch { bookError = "Не удалось очистить встречи." }
+    }
+
+    private var mapEntry: some View {
+        Button { confirmMap = true } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "map.fill").font(.title2).foregroundColor(HunterStyle.night)
+                    .frame(width: 44, height: 44).background(HunterStyle.shine, in: Circle())
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Карта контактов").font(.headline)
+                    Text("Через интернет · передача своего места выключена")
+                        .font(.footnote).foregroundColor(HunterStyle.muted)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption.bold())
+            }.padding(.vertical, 4)
+        }.alert("Открыть карту контактов?", isPresented: $confirmMap) {
+            Button("Разрешить и открыть") { if phase == .active { showingMap = true } }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Apple Maps увидит IP-адрес и запрошенную область карты. После выбора контактов ntfy.sh передаёт зашифрованные данные и видит IP-адрес, канал и время запросов. Лимиты сервиса могут прерывать обмен. Просмотр не запрашивает GPS. Передачу своего места нужно подтвердить отдельно для каждого человека.")
+        }
     }
 
     private var peopleSection: some View {
@@ -183,7 +206,10 @@ struct ContactBookView: View {
                     Text("Встречи").tag(true)
                 }.pickerStyle(.segmented).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
                 if !bookError.isEmpty { Text(bookError).foregroundColor(HunterStyle.amber) }
-                if showingEncounters { encountersSection } else { peopleSection }
+                if showingEncounters { encountersSection } else {
+                    mapEntry
+                    peopleSection
+                }
             }.scrollContentBackground(.hidden).background(HunterBackdrop())
                 .navigationTitle("Записная книга")
                 .searchable(text: $query, prompt: showingEncounters ? "Тема или категория" : "Имя, тема или место")
@@ -205,6 +231,9 @@ struct ContactBookView: View {
         }.tint(HunterStyle.cyan)
             .opacity(phase == .active ? 1 : 0)
             .background(HunterStyle.night.ignoresSafeArea())
+            .fullScreenCover(isPresented: $showingMap, onDismiss: reload) {
+                LiveMapView(storage: model.storage)
+            }
     }
 }
 

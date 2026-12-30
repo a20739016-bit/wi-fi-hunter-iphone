@@ -71,6 +71,32 @@ struct BookCheck {
                                           envelope: "wh1." + altered.base64EncodedString(), now: now)
         precondition(rejected == nil)
         print("PASS BookRelay native CryptoKit, fresh nonces, UTF-8 round trip and altered tag rejection")
+        try checkLive(fields)
+    }
+
+    private static func checkLive(_ f: [String: String]) throws {
+        let now = Int64(f["at"]!)!
+        let secret = try LiveRelay.liveSecret(f["secret"]!)
+        let topic = try BookRelay.topic(secret: secret)
+        precondition(secret == f["liveSecret"] && topic == f["liveTopic"] && topic != f["topic"])
+        let contact = BookContact(peer: f["sender"]!, selfId: f["peer"]!, name: "Test", topic: "Test",
+                                  at: now, secret: f["secret"]!, events: [], since: now)
+        let inbox = try LiveRelay.Inbox([contact])
+        let line = try JSONEncoder().encode(["event": "message", "topic": topic, "message": f["liveEnvelope"]!])
+        let chat = try JSONEncoder().encode(["event": "message", "topic": topic, "message": f["envelope"]!])
+        precondition(inbox.consume(chat, now: now) == nil)
+        precondition(inbox.consume(line, now: now + 50) == nil)
+        precondition(inbox.consume(line, now: now - 6) == nil)
+        let result = inbox.consume(line, now: now)
+        precondition(result?.0 == contact.peer && result?.1.text == f["liveText"])
+        precondition(result?.1.outgoing == false && inbox.consume(line, now: now) == nil)
+        var track = LiveTrack()
+        guard let received = result?.1, track.accept(received, now*1000, 1000),
+              let point = track.spot(now*1000, 1000), point.latitude == 12.345678,
+              point.longitude == -65.4321, point.accuracy == 9,
+              track.spot(now*1000, 51_000) == nil else { throw BookFailure.invalid }
+        print("PASS LivePosition native authenticated synthetic marker, accuracy and monotonic expiry")
+        print("PASS LiveRelay independent Android/Swift fixture, topic separation, freshness and duplicate control")
     }
 }
 #endif

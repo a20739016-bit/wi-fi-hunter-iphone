@@ -134,10 +134,10 @@ enum BookRelay {
     }
 
     @available(macOS 12.0, *)
-    static func publish(secret: String, sender: String, event: BookEvent) async throws {
+    static func publish(secret: String, sender: String, event: BookEvent, transient: Bool = false) async throws {
         let channel = try Channel(secret)
         let body = try seal(channel, sender: sender, event: event)
-        let response = try await request(topic: channel.topic, body: body)
+        let response = try await request(topic: channel.topic, body: body, transient: transient)
         guard message(response, topic: channel.topic) == body else { throw Failure.unavailable }
     }
 
@@ -149,7 +149,7 @@ enum BookRelay {
         return try events(channel, peer: peer, data: data, now: Int64(Date().timeIntervalSince1970))
     }
 
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    final class NoRedirect: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest,
@@ -159,7 +159,7 @@ enum BookRelay {
     }
 
     @available(macOS 12.0, *)
-    private static func request(topic: String, body: String?) async throws -> Data {
+    private static func request(topic: String, body: String?, transient: Bool = false) async throws -> Data {
         let path = body == nil ? "/json?poll=1&since=all" : ""
         guard let url = URL(string: "https://ntfy.sh/" + topic + path) else { throw Failure.invalid }
         let config = URLSessionConfiguration.ephemeral
@@ -177,9 +177,14 @@ enum BookRelay {
             req.httpBody = Data(body.utf8)
             req.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
             req.setValue("no", forHTTPHeaderField: "X-Firebase")
+            if transient {
+                req.setValue("no", forHTTPHeaderField: "X-Cache")
+                req.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+            }
         }
         let limit = body == nil ? maxPoll : maxLine
         do {
+            try Task.checkCancellation()
             // Enforce the limit even when Content-Length is absent.
             let (bytes, response) = try await session.bytes(for: req)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
