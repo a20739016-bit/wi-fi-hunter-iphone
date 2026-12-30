@@ -106,6 +106,22 @@ struct BookCheck {
               track.accept(data,later,86_401_000), track.spot(later,86_401_000) != nil,
               track.spot(later+50_000,86_451_000) == nil else { throw BookFailure.invalid }
         print("PASS background positioning model after 24 simulated hours, fresh encryption and 50-second expiry")
+        let socketURL = try LiveRelay.endpoint(topic, socket: true)
+        let postURL = try LiveRelay.endpoint(topic, socket: false)
+        precondition(socketURL.absoluteString == "wss://router.metapage.io/hunter-map-v2-" + topic)
+        precondition(postURL.absoluteString == "https://router.metapage.io/hunter-map-v2-" + topic)
+        let listener = try LiveRelay.Inbox([contact])
+        var active = LiveTrack()
+        let frame = Data(wire.utf8)
+        guard listener.consumeFrame(frame, topic: f["topic"]!, now:later/1000) == nil,
+              let (from, first) = listener.consumeFrame(frame, topic:topic, now:later/1000),
+              from == contact.peer, active.accept(first,later,86_401_000),
+              listener.consumeFrame(frame, topic:topic, now:later/1000) == nil else { throw BookFailure.invalid }
+        let stopBox = try BookRelay.seal(secret:secret, sender:contact.peer, event:LivePosition.stop(later+1))
+        guard let (_, end) = listener.consumeFrame(Data(stopBox.utf8), topic:topic, now:later/1000),
+              active.accept(end,later+1,86_401_001), active.spot(later+1,86_401_001) == nil,
+              !active.accept(first,later+2,86_401_002) else { throw BookFailure.invalid }
+        print("PASS Map v2 HTTPS/WSS address, encrypted binary frame, channel binding, duplicate rejection and stop")
         print("PASS LiveRelay independent Android/Swift fixture, topic separation, freshness and duplicate control")
         let gate = WatchGate()
         precondition(!gate.accept(received, start, 1000) && !gate.wanted(start, 1000))

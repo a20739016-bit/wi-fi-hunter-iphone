@@ -67,6 +67,48 @@ final class LiveWatchTests: XCTestCase {
     }
     #endif
 
+    func testFullDayOfRenewalsAnd3456FreshPositionsThenStop() throws {
+        func received(_ e: BookEvent) -> BookEvent {
+            BookEvent(id: e.id, kind: e.kind, text: e.text, at: e.at, until: e.until, outgoing: false)
+        }
+        let day: Int64 = 86_400_000
+        let lease = LiveLease(start: t, uptime: up, continuous: true)
+        let gate = WatchGate()
+        var track = LiveTrack()
+        var requests = 0, positions = 0
+        XCTAssertFalse(gate.wanted(t, up))
+        for dt in stride(from: Int64(0), to: day, by: 5_000) {
+            let now = t + dt, elapsed = up + dt
+            if dt % 120_000 == 0 {
+                XCTAssertTrue(gate.accept(incoming(.W1, now), now, elapsed))
+                requests += 1
+            }
+            guard dt % 25_000 == 0 else { continue }
+            XCTAssertTrue(gate.wanted(now, elapsed))
+            let fix = MapFix(latitude: 12.0 + Double(dt) / 1e9, longitude: -64, accuracy: 9, measured: now)
+            let update = try XCTUnwrap(LivePosition.location(fix, now, lease, elapsed))
+            XCTAssertTrue(track.accept(received(update), now, elapsed))
+            XCTAssertEqual(track.spot(now, elapsed)?.at, now / 1000)
+            positions += 1
+        }
+        XCTAssertEqual(requests, 720)
+        XCTAssertEqual(positions, 3456)
+        let end = t + day, elapsed = up + day
+        XCTAssertTrue(lease.active(end, elapsed))
+        XCTAssertTrue(gate.wanted(end, elapsed))
+        XCTAssertNotNil(track.spot(end, elapsed))
+        let stale = MapFix(latitude: 12, longitude: -64, accuracy: 9, measured: end - 25_001)
+        XCTAssertNil(LivePosition.location(stale, end, lease, elapsed))
+        // A fresh packet already in transit must not restore a stopped position.
+        let fresh = MapFix(latitude: 12, longitude: -64, accuracy: 9, measured: end)
+        let delayed = try XCTUnwrap(LivePosition.location(fresh, end, lease, elapsed))
+        gate.clearInterest()
+        XCTAssertFalse(gate.wanted(end + 1, elapsed + 1))
+        XCTAssertTrue(track.accept(received(LivePosition.stop(end + 1)), end + 1, elapsed + 1))
+        XCTAssertFalse(track.accept(received(delayed), end + 2, elapsed + 2))
+        XCTAssertNil(track.spot(end + 2, elapsed + 2))
+    }
+
     func testNoCoordinatesBeforeRequestAndReplaysCannotExtendInterest() {
         let gate = WatchGate()
         let e = incoming(.W1)

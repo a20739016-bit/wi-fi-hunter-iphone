@@ -16,7 +16,6 @@ import Combine
     private var subscription: Task<Void,Never>?
     private var generation = UUID()
     private var tracks = [String:LiveTrack]()
-    private let viewer = LiveViewer()
     private var liveState = Set<AnyCancellable>()
     private var milliseconds: Int64 { Int64(Date().timeIntervalSince1970*1000) }
     private var uptime: Int64 { Int64(ProcessInfo.processInfo.systemUptime*1000) }
@@ -61,7 +60,6 @@ import Combine
         subscribe()
     }
     private func subscribe() {
-        viewer.reset()
         subscription?.cancel()
         generation = UUID()
         let token = generation
@@ -76,8 +74,7 @@ import Combine
                     try await LiveRelay.stream(contacts: people, ready: { [weak self] in
                         Task { @MainActor [weak self] in
                             guard let self, self.generation == token, self.running else { return }
-                            self.viewer.ready(people)
-                            self.status = "На связи. Ждём обновлений от выбранных контактов"
+                            self.status = "Карта на связи. Ждём свежие метки"
                         }
                     }, receive: { [weak self] peer,event in
                         Task { @MainActor [weak self] in
@@ -85,7 +82,6 @@ import Combine
                                   self.listening.contains(peer), self.exists(peer),
                                   let match = people.first(where: { $0.peer == peer }),
                                   self.read(peer)?.secret == match.secret else { return }
-                            self.viewer.incoming(peer,event)
                             let t = self.milliseconds, up = self.uptime
                             if self.tracks[peer]?.accept(event,t,up) == true {
                                 let point = self.tracks[peer]?.spot(t,up)
@@ -95,7 +91,6 @@ import Combine
                     })
                 } catch { if Task.isCancelled { return } }
                 guard !Task.isCancelled, self?.generation == token else { return }
-                self?.viewer.reset()
                 self?.status = "Связь прервалась. Повторяем подключение…"
                 do { try await Task.sleep(nanoseconds:delay*1_000_000_000) } catch { return }
                 delay = min(30,delay*2)
@@ -124,7 +119,6 @@ import Combine
         running = false
         timer?.cancel()
         generation = UUID()
-        viewer.reset()
         subscription?.cancel()
         subscription = nil
         liveState.removeAll()

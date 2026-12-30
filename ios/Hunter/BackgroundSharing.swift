@@ -18,7 +18,6 @@ import Combine
     private var pendingErrors = Set<String>()
     private var manager: CLLocationManager?
     private var timer: Task<Void,Never>?
-    private let watch = LiveWatch()
     private var fix: MapFix?
     private var updating = false
     private var milliseconds: Int64 { Int64(Date().timeIntervalSince1970*1000) }
@@ -68,7 +67,7 @@ import Combine
         recipients[peer] = route
         sharing[peer] = lease.start/1000
         if let manager {
-            if updating { updateWatch() } else { check(manager) }
+            if updating { tick() } else { check(manager) }
             return
         }
         let m = CLLocationManager()
@@ -95,7 +94,7 @@ import Combine
             updating = true
             m.allowsBackgroundLocationUpdates = true
             m.startUpdatingLocation()
-            updateWatch()
+            gpsStatus = "Показ включён. Ждём свежую геопозицию"
             timer = Task { @MainActor [weak self] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
@@ -112,10 +111,6 @@ import Combine
         }
     }
 
-    private func updateWatch() {
-        watch.update(Array(recipients.values))
-        if !recipients.isEmpty { gpsStatus = "Показ включён. Ждём открытия карты у контакта" }
-    }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) { check(manager) }
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard manager === self.manager, updating, let l = locations.last,
@@ -141,37 +136,32 @@ import Combine
         let ms = milliseconds, up = uptime
         for peer in Array(leases.keys) where leases[peer]?.active(ms,up) != true { stopSharing(peer) }
         guard !leases.isEmpty else { return }
-        let targets = leases.keys.filter { watch.wanted($0) }
-        guard !targets.isEmpty else {
-            gpsStatus = "Показ включён. Ждём открытия карты у контакта"
-            return
-        }
         guard let sample = fix, sample.usable(ms) else {
             gpsStatus = "Показ включён. Ждём свежую геопозицию"
             return
         }
-        for peer in targets {
+        for peer in Array(leases.keys) {
             guard sends[peer] == nil, up >= (due[peer] ?? 0), let lease = leases[peer],
                   let c = recipients[peer], let event = LivePosition.location(sample,ms,lease,up) else { continue }
             due[peer] = up+25_000
             sends[peer] = Task { @MainActor [weak self] in
                 guard !Task.isCancelled, let self else { return }
                 defer { if self.leases[peer]?.start == lease.start { self.sends[peer] = nil } }
-                guard self.updating, self.leases[peer]?.start == lease.start, self.watch.wanted(peer),
+                guard self.updating, self.leases[peer]?.start == lease.start, manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse,
                       sample.usable(self.milliseconds), lease.active(self.milliseconds,self.uptime) else { return }
                 do {
                     try await LiveRelay.publish(contact:c,event:event)
                     guard !Task.isCancelled, self.leases[peer]?.start == lease.start else { return }
                     self.pendingErrors.remove(peer)
                     if self.pendingErrors.isEmpty {
-                        self.gpsStatus = "Передано сервису · точность ±\(Int(ceil(sample.accuracy))) м"
+                        self.gpsStatus = "Отправлено на сервер · точность ±\(Int(ceil(sample.accuracy))) м"
                     }
                 } catch {
                     guard !Task.isCancelled, self.leases[peer]?.start == lease.start else { return }
                     self.pendingErrors.insert(peer)
                     let limited = error is BookRelay.RateLimited
                     self.due[peer] = self.uptime + (limited ? 300_000 : 45_000)
-                    self.gpsStatus = limited ? "Лимит ntfy.sh. Повтор через 5 минут" :
+                    self.gpsStatus = limited ? "Сервер ограничил частоту. Повтор через 5 минут" :
                         "Передача не подтверждена. Проверьте интернет"
                 }
             }
@@ -189,7 +179,6 @@ import Combine
             Task { try? await LiveRelay.publish(contact:c,event:stop) }
         }
         if leases.isEmpty {
-            watch.update([])
             timer?.cancel()
             timer = nil
             updating = false
@@ -200,7 +189,7 @@ import Combine
             fix = nil
             archive = nil
             gpsStatus = "Ваша геопозиция не передаётся"
-        } else if updating { updateWatch() }
+        } else if updating { tick() }
     }
     func stopAllSharing() { for peer in Array(leases.keys) { stopSharing(peer) } }
 }
