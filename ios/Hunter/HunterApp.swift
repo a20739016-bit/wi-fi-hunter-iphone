@@ -9,8 +9,10 @@ struct HunterApp: App {
         WindowGroup {
             ContentView(model: model)
                 .preferredColorScheme(.dark)
+                .onAppear { DeveloperProfile.shared.opened() }
                 .onOpenURL { url in BookWake.open(url, storage:model.storage) }
                 .onChange(of: phase) { value in
+                    if value == .active { DeveloperProfile.shared.opened() }
                     model.discoverySceneActive(value == .active, background: value == .background)
                 }
         }
@@ -623,6 +625,7 @@ struct ContentView: View {
             if !model.running {
                 Button { showingHistory = true } label: { Label("Мои чаты и блокировки", systemImage: "bubble.left.and.bubble.right") }
             }
+            DeveloperProfileEntry()
             DisclosureGroup("Диагностика поиска") {
                 Text(model.diagnosticReport).font(.caption).textSelection(.enabled)
                 Button("Скопировать отчёт") { UIPasteboard.general.string = model.diagnosticReport }

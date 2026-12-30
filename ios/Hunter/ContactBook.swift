@@ -192,9 +192,16 @@ final class ContactBook {
             if side && pending.contains(last.id) { keep.insert(last.id) }
             return last
         }
-        let history = all.filter { $0.kind == "text" && !($0.outgoing && pending.contains($0.id)) }
-            .sorted(by: before).suffix(Self.historyLimit)
-        c.events = (Array(history) + queued).sorted(by: before) + controls
+        // Preserve arrival order. A delayed offline text must survive a full
+        // history window even if its sender's timestamp predates every row.
+        let texts = all.filter { $0.kind == "text" }
+        var skip = max(0, texts.count - queued.count - Self.historyLimit)
+        let history = texts.filter { message in
+            if skip == 0 || (message.outgoing && pending.contains(message.id)) { return true }
+            skip -= 1
+            return false
+        }
+        c.events = history + controls
         c.pending = c.pending.filter { keep.contains($0) }
     }
     func merge(_ peer: String, events: [BookEvent]) throws {

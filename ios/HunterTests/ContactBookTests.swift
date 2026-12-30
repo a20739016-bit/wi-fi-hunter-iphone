@@ -246,6 +246,14 @@ final class ContactBookTests: XCTestCase {
         let done = try XCTUnwrap(book.find(bob))
         XCTAssertTrue(done.pending.isEmpty)
         XCTAssertEqual(done.events.count,500)
+        let late = BookEvent(id:UUID().uuidString.lowercased(),kind:"text",text:"Late",
+                             at:t-30,until:0,outgoing:false)
+        try book.merge(bob,events:[late])
+        try reopened.merge(bob,events:[late])
+        let after = try XCTUnwrap(book.find(bob))
+        XCTAssertEqual(after.events.count,500)
+        XCTAssertEqual(after.events.last,late)
+        XCTAssertEqual(after.events.filter { $0.id == late.id }.count,1)
     }
 
     func testPendingPlaceExpiresOrIsSupersededAndNewKeyDoesNotInheritQueue() throws {

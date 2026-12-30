@@ -93,6 +93,7 @@ struct LiveMapView: View {
     @StateObject private var session: LiveMapSession
     @State private var people: [MapPerson] = []
     @State private var pendingShare: MapPerson?
+    @State private var showingTraccar = false
     @State private var camera = CameraRequest(action: .overview)
     @State private var problem = ""
     @State private var closed = false
@@ -255,6 +256,9 @@ struct LiveMapView: View {
             List {
                 if !problem.isEmpty { Text(problem).foregroundColor(HunterStyle.amber) }
                 transmitting
+                Button { showingTraccar = true } label: {
+                    Label("Моя точка в Traccar",systemImage:"location.circle")
+                }
                 Section {
                     if !session.gpsStatus.isEmpty {
                         Text(session.gpsStatus).font(.footnote).foregroundColor(HunterStyle.amber)
@@ -297,6 +301,7 @@ struct LiveMapView: View {
         .allowsHitTesting(phase == .active && !closed)
         .onAppear { load() }
         .onDisappear { shutDown() }
+        .sheet(isPresented:$showingTraccar) { TraccarExport() }
         .onChange(of: phase) { value in
             if value == .background { finish() }
             else if value == .active { load() }
