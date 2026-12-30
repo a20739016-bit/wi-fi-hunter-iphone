@@ -9,6 +9,14 @@ struct BookCheck {
         defer { try? FileManager.default.removeItem(at: dir) }
         let a = ChatArchive(directory: dir.appendingPathComponent("a"))
         let b = ChatArchive(directory: dir.appendingPathComponent("b"))
+        // Synthetic keys for this temporary test directory only. Android checks
+        // the same pair against the independently generated HKDF vector.
+        for (index, store) in [a,b].enumerated() {
+            try store.write(Data(repeating: UInt8(index+1),count: 32),
+                            to: store.directory.appendingPathComponent("profile.key"))
+            try store.write(Data(repeating: UInt8(index+3),count: 32),
+                            to: store.directory.appendingPathComponent("book-agreement.v1"))
+        }
         var original: String?
         for i: Int64 in [2, 4] {
             let x = try RememberPeer.make(storage: a, mine: i, theirs: i+1, name: "Ира")
@@ -17,6 +25,7 @@ struct BookCheck {
                   let left = try x.bookLink?(y.offer,yid), let right = try y.bookLink?(x.offer,xid)
             else { throw BookFailure.invalid }
             precondition(left.secret == right.secret && left.selfId == xid && right.selfId == yid)
+            precondition(left.secret == "EwkdYL27L71GpD4YQsDjKIuKMohgdOf2Gwq3RY5V4YQ=")
             if let original { precondition(original == left.secret) }
             original = left.secret
             var changed = x.offer

@@ -11,6 +11,16 @@ private func bookTrim(_ value: String) -> String {
     value.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+// Remove stale place labels even when the network is off and the list stays open.
+private func waitForPlaceExpiry(_ until: Int64?) async -> Bool {
+    guard let until else { return false }
+    let remaining = Double(until) - Date().timeIntervalSince1970
+    do {
+        try await Task.sleep(nanoseconds: UInt64(max(0.05, min(3900,remaining + 0.05)) * 1_000_000_000))
+        return !Task.isCancelled
+    } catch { return false }
+}
+
 struct SavedContactHint: View {
     let storage: ChatArchive
     let peer: String
@@ -69,8 +79,12 @@ struct ContactBookView: View {
     private var filteredContacts: [BookContact] {
         let term = bookTrim(query)
         return contacts.filter {
-            term.isEmpty || $0.name.localizedCaseInsensitiveContains(term) || $0.topic.localizedCaseInsensitiveContains(term)
+            term.isEmpty || $0.name.localizedCaseInsensitiveContains(term) || $0.topic.localizedCaseInsensitiveContains(term) ||
+            $0.place(outgoing: false)?.text.localizedCaseInsensitiveContains(term) == true
         }
+    }
+    private var nextExpiry: Int64? {
+        contacts.compactMap { $0.events.last(where: { !$0.outgoing && $0.kind == "place" })?.until }.min()
     }
     private var filteredEncounters: [BookEncounter] {
         let term = bookTrim(query)
@@ -119,6 +133,11 @@ struct ContactBookView: View {
                             Text(contact.name).font(.headline)
                             Text(contact.topic).font(.subheadline).lineLimit(2)
                             Text(bookDate(contact.at)).font(.caption).foregroundColor(HunterStyle.muted)
+                            if let place = contact.place(outgoing: false) {
+                                Label(place.text, systemImage: "mappin.circle.fill")
+                                    .font(.subheadline).foregroundColor(HunterStyle.teal)
+                                Text("Указано вручную · до \(bookDate(place.until))").font(.caption)
+                            }
                         }
                     }.padding(.vertical, 4)
                 }
@@ -167,7 +186,8 @@ struct ContactBookView: View {
                 if showingEncounters { encountersSection } else { peopleSection }
             }.scrollContentBackground(.hidden).background(HunterBackdrop())
                 .navigationTitle("Записная книга")
-                .searchable(text: $query, prompt: showingEncounters ? "Тема или категория" : "Псевдоним или тема")
+                .searchable(text: $query, prompt: showingEncounters ? "Тема или категория" : "Имя, тема или место")
+                .task(id: nextExpiry) { if await waitForPlaceExpiry(nextExpiry) { reload() } }
                 .navigationDestination(for: String.self) { peer in
                     BookContactDetail(model: model, peer: peer).id(peer)
                 }
@@ -336,6 +356,9 @@ private struct BookContactDetail: View {
     }
     private var activeChat: Bool { model.connected && model.session?.contact == peer }
     private var canPoll: Bool { visible && phase == .active && exchange.allowed }
+    private var nextExpiry: Int64? {
+        exchange.contact?.events.filter { $0.kind == "place" }.map(\.until).min()
+    }
     private func changeName() {
         let next = bookTrim(rename)
         guard !next.isEmpty, next.utf16.count <= 32 else { return }
@@ -549,6 +572,12 @@ private struct BookContactDetail: View {
         .onChange(of: phase) { value in
             if value != .active { prompt = nil; exchange.stop() }
             else if visible { exchange.load(model.storage, peer) }
+        }
+        .task(id: nextExpiry) {
+            if await waitForPlaceExpiry(nextExpiry), visible, phase == .active {
+                if case .some(.map(_)) = prompt { prompt = nil }
+                exchange.load(model.storage, peer)
+            }
         }
         .task(id: canPoll) {
             guard canPoll else { return }
