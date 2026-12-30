@@ -97,6 +97,7 @@ struct ContentView: View {
     @ObservedObject var model: NearbyModel
     @Namespace private var navigationMotion
     @State private var showingHistory = false
+    @State private var showingBook = false
     @State private var showingLicenses = false
     @State private var tab = 0
     @State private var picked: SearchPerson?
@@ -104,12 +105,13 @@ struct ContentView: View {
     @State private var confirmMeeting = false
     @State private var confirmGeo = false
     @State private var confirmPairCheck = false
+    @State private var confirmContactBlock = false
     @State private var displayedCode: String?
     // Present from a single host. A sheet covering another participant must
     // finish dismissing before the incoming code can be shown on the radar.
     private func showCodeAfterSheet() {
         guard picked == nil, !model.showingResults, !model.showingReview, !model.showingChat,
-              !showingHistory, !showingLicenses else { return }
+              !showingBook, !showingHistory, !showingLicenses else { return }
         displayedCode = model.verificationCode
     }
     private func verificationChanged(_ code: String?) {
@@ -118,12 +120,14 @@ struct ContentView: View {
         tab = 0
         confirmMeeting = false
         confirmGeo = false
+        confirmContactBlock = false
         if picked != nil || model.showingResults || model.showingReview || model.showingChat ||
-            showingHistory || showingLicenses {
+            showingBook || showingHistory || showingLicenses {
             picked = nil
             model.showingResults = false
             model.showingReview = false
             model.showingChat = false
+            showingBook = false
             showingHistory = false
             showingLicenses = false
         } else {
@@ -134,7 +138,8 @@ struct ContentView: View {
     private var radarVisible: Bool {
         guard phase == .active, tab == 0, model.connected else { return false }
         if picked != nil || confirmMeeting || confirmGeo || model.verificationCode != nil { return false }
-        return !model.showingChat && !model.showingReview && !model.showingResults && !showingHistory && !showingLicenses
+        return !model.showingChat && !model.showingReview && !model.showingResults &&
+            !showingBook && !showingHistory && !showingLicenses
     }
     private func openCard(_ p: SearchPerson) {
         picked = p
@@ -349,6 +354,7 @@ struct ContentView: View {
                 TextField("Напишите запрос или выберите тему", text:$model.topic,axis:.vertical)
                     .lineLimit(1...4).font(.subheadline)
             }.padding(14).background(ocean.opacity(0.7),in:RoundedRectangle(cornerRadius:14))
+            BookProfileSettings(model: model)
             if let card = model.confirmedCard {
                 Label("Запрос подтверждён",systemImage:"checkmark.circle.fill").foregroundColor(accent)
                 Text(card.topic).font(.subheadline)
@@ -381,13 +387,11 @@ struct ContentView: View {
             if !model.bluetoothOnly {
                 Text("Поиск и публикация идут одновременно. Условия видны до подключения.").font(.footnote).foregroundColor(.secondary)
             }
-            DisclosureGroup("Сохранённый запрос и история") {
+            DisclosureGroup("Сохранённый запрос") {
                 VStack(alignment:.leading,spacing:14) {
                     Button("Сохранить запрос на устройстве") { model.saveRequest() }
                     Button("Восстановить") { model.restoreRequest() }
                     Button("Удалить сохранённый запрос",role:.destructive) { model.removeRequest() }
-                    Toggle("Запоминать чаты на устройстве",isOn:$model.remember)
-                    Text("Для сохранения оба включают эту опцию. После сверки кода собеседник получит постоянный ключ профиля.").font(.footnote)
                 }.padding(.top,8)
             }.font(.subheadline)
         }
@@ -533,6 +537,7 @@ struct ContentView: View {
                 Text(s.recovering ? "Восстанавливаем Bluetooth…" : s.notice)
                 if s.chatId != nil {
                     primary("Открыть чат") { model.showingChat = true }
+                    if let key = s.contact { SavedContactHint(storage: model.storage, peer: key) }
                 } else if s.incoming != nil && !s.recovering {
                     primary("Принять приглашение") { model.respond(true) }
                     Button("Отклонить приглашение", role: .destructive) { model.respond(false) }
@@ -542,7 +547,12 @@ struct ContentView: View {
                     Text(s.invitationBlockReason).font(.footnote)
                 }
                 if s.contact != nil {
-                    Button("Заблокировать профиль и закрыть связь", role: .destructive) { model.blockCurrent() }
+                    Button("Заблокировать профиль и закрыть связь", role: .destructive) { confirmContactBlock = true }
+                        .confirmationDialog("Закрыть связь и заблокировать профиль? Контакт и его интернет-переписка удалятся с устройства.",
+                                            isPresented: $confirmContactBlock, titleVisibility: .visible) {
+                            Button("Заблокировать", role: .destructive) { model.blockCurrent() }
+                            Button("Отмена", role: .cancel) {}
+                        }
                 }
             }
         }
@@ -608,6 +618,7 @@ struct ContentView: View {
     }
     private var tools: some View {
         Panel {
+            bookEntry
             if !model.running {
                 Button { showingHistory = true } label: { Label("Мои чаты и блокировки", systemImage: "bubble.left.and.bubble.right") }
             }
@@ -624,6 +635,20 @@ struct ContentView: View {
             }
             Button("Лицензии компонентов") { showingLicenses = true }.font(.footnote)
         }
+    }
+    private var bookEntry: some View {
+        Button { showingBook = true } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "person.2.fill")
+                    .font(.title2).foregroundColor(HunterStyle.cyan)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Записная книга").font(.headline).foregroundColor(.white)
+                    Text("Контакты, встречи и переписка").font(.caption).foregroundColor(HunterStyle.muted)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundColor(HunterStyle.muted)
+            }.padding(.vertical, 6).contentShape(Rectangle())
+        }.buttonStyle(HunterPress())
     }
     private var navigation: some View {
         HStack(spacing:0) {
@@ -698,6 +723,7 @@ struct ContentView: View {
                             }
                         }
                     } else if tab == 2 {
+                        Panel { bookEntry }
                         if model.connected { conversation }
                         else {
                             Panel {
@@ -731,12 +757,13 @@ struct ContentView: View {
         .onChange(of: model.running) { running in
             tab = 0
             expandedRequest = false
-            if !running { confirmMeeting = false; confirmGeo = false; picked = nil }
+            if !running { confirmMeeting = false; confirmGeo = false; confirmContactBlock = false; picked = nil }
         }
         .scrollDismissesKeyboard(.interactively)
         .background(HunterBackdrop())
         .tint(accent)
         .sheet(isPresented: $model.showingReview, onDismiss: showCodeAfterSheet) { if let draft = model.draft { RequestReviewView(model: model, draft: draft) } }
+        .sheet(isPresented: $showingBook, onDismiss: showCodeAfterSheet) { ContactBookView(model: model) }
         .sheet(isPresented: $showingHistory, onDismiss: showCodeAfterSheet) { HistoryView(storage: model.storage) }
         .sheet(isPresented: $model.showingChat, onDismiss: showCodeAfterSheet) { if let chat = model.session { ConversationView(model: model, chat: chat) } }
         .sheet(isPresented: $showingLicenses, onDismiss: showCodeAfterSheet) { ThirdPartyLicensesView() }

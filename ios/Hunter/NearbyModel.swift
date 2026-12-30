@@ -114,6 +114,23 @@ final class NearbyModel: NSObject, ObservableObject {
     @Published var showingResults = false
     @Published var publicDisclosure = false
     @Published var remember = false
+    @Published var profileNickname = ""
+    @Published var keepEncounterHistory = UserDefaults.standard.object(forKey: "hunter.saveEncounters") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(keepEncounterHistory, forKey: "hunter.saveEncounters") }
+    }
+    @Published private(set) var bookRevision = 0
+    @Published private(set) var encounterWarning = ""
+    func bookChanged() { bookRevision &+= 1 }
+    private func recordEncounter(_ preview: PublicPreview) {
+        guard keepEncounterHistory, !checkingPair else { return }
+        do {
+            try storage.book.record(preview)
+            encounterWarning = ""
+            bookChanged()
+        } catch {
+            encounterWarning = "Не удалось записать встречу. Проверьте доступность хранилища."
+        }
+    }
     @Published var lastReport: String = UserDefaults.standard.string(forKey: "lastHunterReport") ?? ""
     func hide(_ person: SearchPerson, reason: String? = nil) {
         guard let preview = person.preview,
@@ -143,7 +160,7 @@ final class NearbyModel: NSObject, ObservableObject {
         guard let key = session?.contact else { return }
         do {
             try storage.block(key)
-            stop(); session = nil; status = "Профиль заблокирован"
+            stop(); session = nil; bookChanged(); status = "Профиль заблокирован"
         } catch { status = "Не удалось сохранить блокировку" }
     }
     func saveRequest() {
@@ -1024,6 +1041,7 @@ extension NearbyModel: AdvertiserDelegate {
               !results.hidden(preview.nonce, now: now), local.matching(preview.card, nowMinutes: now).matched,
               connections.allow(id), results.advertised(id, data: context, now: now, local: local),
               radio.receive(id, preview) else { connectionRequestHandler(false); return }
+        recordEncounter(preview)
         consent?.reject()
         consent = ConnectionConsent(local: local, preview: preview)
         knownEndpoints[id] = endpointID; results.connecting(id)
@@ -1054,6 +1072,7 @@ extension NearbyModel: DiscovererDelegate {
         if results.advertised(id, data: context, now: now, local: local) {
             knownEndpoints[id] = endpointID; diagnostics.record(.accepted)
             if let preview = inspected.preview {
+                recordEncounter(preview)
                 let status = local.matching(preview.card, nowMinutes: now).status
                 diagnostics.record(status == "match" ? .match : status == "no_match" ? .noMatch : .clarify)
                 if status == "match" { notifySearch(proposal: false) }
@@ -1095,7 +1114,11 @@ extension NearbyModel: ConnectionManagerDelegate {
         }
         let memory: RememberPeer?
         if remember && !checkingPair {
-            do { memory = try RememberPeer.make(storage: storage, mine: run.nonce, theirs: consent.preview.nonce) }
+            do {
+                let name = profileNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                memory = try RememberPeer.make(storage: storage, mine: run.nonce, theirs: consent.preview.nonce,
+                                               name: name.isEmpty ? "Участник" : name)
+            }
             catch { fail("Не удалось открыть ключ профиля"); return }
         } else { memory = nil }
         diagnostics.record(.connected)

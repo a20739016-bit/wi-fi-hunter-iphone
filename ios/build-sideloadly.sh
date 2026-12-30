@@ -8,6 +8,14 @@ xcodebuild -version
 # Exercise the exact iOS transport logic with native macOS CryptoKit. No simulator.
 xcrun swiftc -D STREET_CHECK Hunter/StreetFrames.swift Hunter/StreetLink.swift Hunter/StreetRoutes.swift StreetCheck.swift -o "$work/street-check"
 "$work/street-check" > "$work/street-check.txt"
+core=()
+for file in Hunter/*.swift; do
+  if [[ "$file" != Hunter/StreetRadio.swift ]] && ! grep -Eq '^import (SwiftUI|UIKit|NearbyConnections|CoreLocation|CoreBluetooth|NearbyInteraction|CoreMotion|Combine)' "$file"; then
+    core+=("$file")
+  fi
+done
+xcrun swiftc -D BOOK_CHECK "${core[@]}" BookCheck.swift -o "$work/book-check"
+"$work/book-check" >> "$work/street-check.txt"
 cat "$work/street-check.txt"
 xcodegen generate --spec project.yml
 xcodebuild -quiet -project NearbyHunter.xcodeproj -scheme Hunter -configuration Release \

@@ -1,0 +1,67 @@
+#if BOOK_CHECK
+import Foundation
+
+/// Runs without a network during the native device build, from the ios directory.
+@main
+struct BookCheck {
+    static func main() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = ChatArchive(directory: dir.appendingPathComponent("a"))
+        let b = ChatArchive(directory: dir.appendingPathComponent("b"))
+        var original: String?
+        for i: Int64 in [2, 4] {
+            let x = try RememberPeer.make(storage: a, mine: i, theirs: i+1, name: "Ира")
+            let y = try RememberPeer.make(storage: b, mine: i+1, theirs: i, name: "Ян")
+            guard let xid = y.identify(x.offer), let yid = x.identify(y.offer),
+                  let left = try x.bookLink?(y.offer,yid), let right = try y.bookLink?(x.offer,xid)
+            else { throw BookFailure.invalid }
+            precondition(left.secret == right.secret && left.selfId == xid && right.selfId == yid)
+            if let original { precondition(original == left.secret) }
+            original = left.secret
+            var changed = x.offer
+            changed.bookName = "Друг"
+            let invalid = try? y.bookLink?(changed,xid)
+            precondition(invalid == nil)
+            try a.book.remember(yid, link: left, topic: "Кофе")
+            let message = try BookEvent.create(kind: "place", text: "У музея")
+            let sealed = try BookRelay.seal(secret: right.secret, sender: yid, event: message)
+            guard let place = try BookRelay.open(secret: left.secret, peer: yid, envelope: sealed, now: bookNow())
+            else { throw BookFailure.invalid }
+            try a.book.merge(yid, events: [place,place])
+            let saved = try a.book.find(yid)
+            precondition(saved?.place(outgoing: false)?.text == message.text)
+        }
+        print("PASS Book native ECDSA identity, ECDH, HKDF, nickname binding, persistence and encrypted place")
+        let input = try String(contentsOfFile: "BookFixture.txt", encoding: .utf8)
+        let fields = Dictionary(uniqueKeysWithValues: input.split(whereSeparator: { $0.isNewline }).map {
+            let pair = $0.split(separator: "=", maxSplits: 1)
+            return (String(pair[0]), String(pair[1]))
+        })
+        let secret = fields["secret"]!, sender = fields["sender"]!, peer = fields["peer"]!
+        let envelope = fields["envelope"]!, now = Int64(fields["at"]!)!
+        let text = String(data: Data(base64Encoded: fields["text64"]!)!, encoding: .utf8)!
+        let topic = try BookRelay.topic(secret: secret)
+        precondition(topic == fields["topic"] && topic.utf8.count == 64)
+        let received = try BookRelay.open(secret: secret, peer: sender, envelope: envelope, now: now)
+        precondition(received?.text == text && received?.id == fields["id"] && received?.kind == fields["kind"])
+        precondition(received?.at == now && received?.until == 0 && received?.outgoing == false)
+        let own = try BookRelay.open(secret: secret, peer: peer, envelope: envelope, now: now)
+        precondition(own == nil)
+        print("PASS BookRelay independent Android/Swift fixture, topic and expected sender")
+
+        let event = BookEvent(id: fields["id"]!, kind: "text", text: text, at: now, until: 0, outgoing: true)
+        let first = try BookRelay.seal(secret: secret, sender: sender, event: event)
+        let next = try BookRelay.seal(secret: secret, sender: sender, event: event)
+        precondition(first.hasPrefix("wh1.") && first != next && !first.contains(text))
+        let copy = try BookRelay.open(secret: secret, peer: sender, envelope: first, now: now)
+        precondition(copy?.text == text && copy?.outgoing == false)
+        var altered = Data(base64Encoded: String(first.dropFirst(4)))!
+        altered[altered.count - 1] ^= 1
+        let rejected = try BookRelay.open(secret: secret, peer: sender,
+                                          envelope: "wh1." + altered.base64EncodedString(), now: now)
+        precondition(rejected == nil)
+        print("PASS BookRelay native CryptoKit, fresh nonces, UTF-8 round trip and altered tag rejection")
+    }
+}
+#endif

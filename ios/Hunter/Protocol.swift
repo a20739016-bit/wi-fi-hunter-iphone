@@ -69,6 +69,8 @@ final class Session {
     private let memory: RememberPeer?
     private let invites: InviteGate
     private(set) var contact: String?
+    private var pendingBook: BookLink?
+    private(set) var bookSaved = false
     private(set) var fatal: String?
     private var ready = false
     private var dirty = false
@@ -209,6 +211,14 @@ final class Session {
         }
         chatId = id
         notice = contact == nil ? "Чат открыт без сохранения" : "Чат сохранён на устройстве"
+        if let memory, let contact, let pendingBook, let remote {
+            do {
+                try memory.storage.book.remember(contact, link: pendingBook, topic: remote.topic)
+                bookSaved = true
+                notice = "Чат сохранён. Контакт в записной книге"
+            } catch { notice = "Чат сохранён, но контакт записать не удалось" }
+            self.pendingBook = nil
+        }
         return true
     }
     private func answer(_ type: String, _ id: String) {
@@ -428,6 +438,11 @@ final class Session {
                 if let memory, let profile = m.profile {
                     guard let verified = memory.identify(profile) else { abort("Не удалось проверить профиль"); return }
                     guard !memory.storage.blocked(verified) else { abort("Этот профиль заблокирован"); return }
+                    if profile.extended {
+                        guard let makeLink = memory.bookLink, let link = try? makeLink(profile, verified)
+                        else { abort("Не удалось проверить данные контакта"); return }
+                        pendingBook = link
+                    }
                     contact = verified
                 }
                 remote = c; notice = matches ? "Запросы совместимы" : "Совпадение не подтверждено"

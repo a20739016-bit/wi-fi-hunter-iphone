@@ -4,10 +4,15 @@ struct RememberPeer {
     let storage: ChatArchive
     let offer: PeerOffer
     let identify: (PeerOffer) -> String?
+    var bookLink: ((PeerOffer, String) throws -> BookLink)? = nil
 }
 struct PeerOffer: Codable {
     let key: String
     let signature: String
+    var bookName: String?
+    var bookKey: String?
+    var bookProof: String?
+    var extended: Bool { bookName != nil || bookKey != nil || bookProof != nil }
 }
 struct SavedChat: Codable {
     let peer: String
@@ -17,6 +22,7 @@ struct SavedChat: Codable {
     let updated: Int64
 }
 final class ChatArchive {
+    lazy var book = ContactBook(self)
     let directory: URL
     init(directory: URL) { self.directory = directory }
     private func valid(_ peer: String) -> Bool {
@@ -49,6 +55,7 @@ final class ChatArchive {
     func block(_ peer: String) throws {
         guard valid(peer) else { throw CocoaError(.fileWriteInvalidFileName) }
         try write(Data(), to: path(peer, "blocked"))
+        try book.delete(peer)
     }
     func remove(_ peer: String, blocked: Bool = false) throws {
         guard valid(peer) else { throw CocoaError(.fileWriteInvalidFileName) }

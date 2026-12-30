@@ -96,6 +96,8 @@ struct HistoryView: View {
         NavigationView {
             List {
                 if !error.isEmpty { Text(error).foregroundColor(.red) }
+                Text("Локальная история и блокировки. Контакты и сообщения через интернет находятся в «Записной книге».")
+                    .font(.footnote).foregroundColor(HunterStyle.muted)
                 if keys.isEmpty { Text("Здесь появятся сохранённые чаты. Для повторной отправки подключитесь и примите новое приглашение.") }
                 ForEach(keys, id: \.self) { key in
                     let blocked = storage.blocked(key)
@@ -119,6 +121,22 @@ struct HistoryView: View {
     }
 }
 
+struct SavedHistoryLines: View {
+    let saved: SavedChat
+    var body: some View {
+        if !saved.draft.isEmpty { Text("Черновик · \(saved.draft)").textSelection(.enabled) }
+        ForEach(saved.lines) { row in
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.text).textSelection(.enabled)
+                Text(row.status).font(.caption).foregroundColor(HunterStyle.muted)
+            }
+        }
+        if saved.lines.isEmpty && saved.draft.isEmpty {
+            Text("Сообщений пока нет").foregroundColor(HunterStyle.muted)
+        }
+    }
+}
+
 private struct HistoryDetail: View {
     let storage: ChatArchive
     let key: String
@@ -127,6 +145,7 @@ private struct HistoryDetail: View {
     let finished: (Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var deleting = false
+    @State private var blocking = false
     private func change(_ work: () throws -> Void) {
         do { try work(); finished(false) } catch { finished(true) }
         dismiss()
@@ -134,19 +153,20 @@ private struct HistoryDetail: View {
     var body: some View {
         List {
             if let saved {
-                if !saved.draft.isEmpty { Text("Черновик · \(saved.draft)") }
-                ForEach(saved.lines) { row in
-                    VStack(alignment: .leading) { Text(row.text); Text(row.status).font(.caption) }
-                }
+                SavedHistoryLines(saved: saved)
             } else { Text("Переписка отсутствует или недоступна") }
             Button(blocked ? "Разблокировать" : "Заблокировать") {
-                change {
-                    if blocked { try storage.remove(key, blocked: true) } else { try storage.block(key) }
-                }
+                if blocked { change { try storage.remove(key, blocked: true) } }
+                else { blocking = true }
+            }
+            .confirmationDialog("Заблокировать профиль и удалить контакт с интернет-перепиской на этом устройстве? Разблокировка их не восстановит.",
+                                isPresented: $blocking, titleVisibility: .visible) {
+                Button("Заблокировать", role: .destructive) { change { try storage.block(key) } }
+                Button("Отмена", role: .cancel) {}
             }
             Button("Удалить чат", role: .destructive) { deleting = true }
         }.navigationTitle("Профиль · " + key.prefix(10))
-            .confirmationDialog("Удалить сообщения и черновик с этого устройства? Блокировка сохранится.", isPresented: $deleting, titleVisibility: .visible) {
+            .confirmationDialog("Удалить локальный чат и черновик с этого устройства? Записная книга и блокировка не изменятся.", isPresented: $deleting, titleVisibility: .visible) {
                 Button("Удалить", role: .destructive) { change { try storage.remove(key) } }
             }
     }
