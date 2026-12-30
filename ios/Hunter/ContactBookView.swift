@@ -123,7 +123,7 @@ struct ContactBookView: View {
                     .frame(width: 44, height: 44).background(HunterStyle.shine, in: Circle())
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Карта контактов").font(.headline)
-                    Text("Через интернет · передача своего места выключена")
+                    Text("Через интернет · приём и показ включаются отдельно")
                         .font(.footnote).foregroundColor(HunterStyle.muted)
                 }
                 Spacer()
@@ -133,7 +133,7 @@ struct ContactBookView: View {
             Button("Разрешить и открыть") { if phase == .active { showingMap = true } }
             Button("Отмена", role: .cancel) {}
         } message: {
-            Text("Apple Maps увидит IP-адрес и запрошенную область карты. После выбора контактов ntfy.sh передаёт зашифрованные данные и видит IP-адрес, канал и время запросов. Лимиты сервиса могут прерывать обмен. Просмотр не запрашивает GPS. Передачу своего места нужно подтвердить отдельно для каждого человека.")
+            Text("Apple Maps увидит IP-адрес и запрошенную область карты. Включение приёма отправит выбранному контакту зашифрованный запрос просмотра без ваших координат. ntfy.sh видит IP-адрес, канал и время. Возможны задержки из-за лимитов сервиса.\n\nПросмотр не запрашивает GPS и работает только на открытой карте. Показ своего места включается отдельно для каждого. Если вы его включили, он продолжится в фоне и после закрытия карты.")
         }
     }
 
@@ -229,6 +229,7 @@ struct ContactBookView: View {
                     Button("Отмена", role: .cancel) {}
                 }
         }.tint(HunterStyle.cyan)
+            .safeAreaInset(edge: .top, spacing: 0) { BackgroundSharingBar(storage: model.storage) }
             .opacity(phase == .active ? 1 : 0)
             .background(HunterStyle.night.ignoresSafeArea())
             .fullScreenCover(isPresented: $showingMap, onDismiss: reload) {
@@ -446,8 +447,8 @@ private struct BookContactDetail: View {
                              exchange.send("place", place, storage: model.storage)
                          }, secondaryButton: cancel)
         case .stopPlace:
-            return Alert(title: Text("Остановить показ?"),
-                         message: Text("Собеседник увидит изменение при обновлении. Это не гарантирует удаление с сервера или со снимков экрана."),
+            return Alert(title: Text("Скрыть текст места встречи?"),
+                         message: Text("Собеседник увидит изменение при обновлении. Это не гарантирует удаление с сервера или со снимков экрана. Передача координат на карте управляется отдельно."),
                          primaryButton: .default(Text("Остановить")) {
                              exchange.send("clear", "", storage: model.storage)
                          }, secondaryButton: cancel)
@@ -473,6 +474,7 @@ private struct BookContactDetail: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label(contact.name, systemImage: "person.crop.circle.badge.checkmark")
                     .font(.title3.bold()).foregroundColor(HunterStyle.cyan)
+                Text("Профиль · \(String(contact.peer.prefix(10)))").font(.caption.monospaced())
                 Text(contact.topic).font(.subheadline)
                 Text(bookDate(contact.at)).font(.caption).foregroundColor(HunterStyle.muted)
             }.padding(.vertical, 4)
@@ -494,15 +496,15 @@ private struct BookContactDetail: View {
                         if exchange.busy { ProgressView() }
                     }
                 }.disabled(exchange.busy)
-                Button("Отключить интернет-обмен") {
+                Button("Отключить обмен в чате") {
                     exchange.stop()
-                    exchange.note = "Интернет-обмен выключен."
+                    exchange.note = "Обмен в чате выключен. Показ координат на карте управляется отдельно."
                 }
             } else {
                 Button { prompt = .consent } label: {
                     Label("Написать через интернет", systemImage: "lock.bubble")
                 }
-                Text("Интернет-обмен выключен. Для синхронизации оба участника открывают свой диалог и разрешают обмен.")
+                Text("Обмен в этом чате выключен. Для синхронизации оба участника открывают свой диалог и разрешают обмен.")
                     .font(.footnote).foregroundColor(HunterStyle.muted)
             }
             if !exchange.note.isEmpty { Text(exchange.note).font(.footnote).foregroundColor(HunterStyle.amber) }
@@ -520,9 +522,9 @@ private struct BookContactDetail: View {
             if let sent = contact.place(outgoing: true) {
                 Text("Вы указали «\(sent.text)» до \(bookDate(sent.until))")
                 if exchange.allowed {
-                    Button("Остановить показ", role: .destructive) { prompt = .stopPlace }.disabled(exchange.busy)
+                    Button("Скрыть текст места встречи", role: .destructive) { prompt = .stopPlace }.disabled(exchange.busy)
                 } else {
-                    Text("Чтобы остановить показ раньше, разрешите интернет-обмен и отправьте команду остановки.")
+                    Text("Чтобы скрыть текст раньше, включите обмен в чате и отправьте команду остановки.")
                         .font(.caption).foregroundColor(HunterStyle.muted)
                 }
             }
@@ -533,7 +535,7 @@ private struct BookContactDetail: View {
                     .disabled(exchange.busy || bookTrim(exchange.placeDraft).isEmpty || exchange.placeDraft.utf16.count > 80)
             }
         } header: { Text("Место встречи") }
-        footer: { Text("До 80 символов. GPS не используется. Показ заканчивается через час. Для досрочной остановки отправьте команду до удаления контакта.") }
+        footer: { Text("Текст до 80 символов показывается один час без GPS. Скрыть текст можно до удаления контакта. Показ координат на карте управляется отдельно.") }
     }
 
     private func conversation(_ contact: BookContact) -> some View {

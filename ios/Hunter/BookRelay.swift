@@ -7,6 +7,7 @@ import FoundationNetworking
 
 /// Opt-in Internet transport for a single saved contact, separate from BLE discovery.
 enum BookRelay {
+    struct RateLimited: Error {}
     private static let prefix = "wh1."
     private static let maxWire = 4096
     private static let maxLine = 8192
@@ -187,6 +188,7 @@ enum BookRelay {
             try Task.checkCancellation()
             // Enforce the limit even when Content-Length is absent.
             let (bytes, response) = try await session.bytes(for: req)
+            if (response as? HTTPURLResponse)?.statusCode == 429 { throw RateLimited() }
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                   http.expectedContentLength <= Int64(limit),
                   http.value(forHTTPHeaderField: "X-Messages-Truncated") != "1" else { throw Failure.unavailable }
@@ -196,6 +198,8 @@ enum BookRelay {
                 data.append(byte)
             }
             return data
+        } catch let limit as RateLimited {
+            throw limit
         } catch {
             // Platform errors can contain the topic URL. Keep them out of the UI.
             try Task.checkCancellation()

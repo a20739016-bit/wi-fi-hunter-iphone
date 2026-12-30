@@ -96,7 +96,36 @@ struct BookCheck {
               point.longitude == -65.4321, point.accuracy == 9,
               track.spot(now*1000, 51_000) == nil else { throw BookFailure.invalid }
         print("PASS LivePosition native authenticated synthetic marker, accuracy and monotonic expiry")
+        let start = now*1000
+        let grant = LiveLease(start:start,uptime:1000,continuous:true)
+        let later = start + 86_400_000
+        let fix = MapFix(latitude:1,longitude:2,accuracy:5,measured:later)
+        guard let fresh = LivePosition.location(fix,later,grant,86_401_000) else { throw BookFailure.invalid }
+        let wire = try BookRelay.seal(secret:secret,sender:contact.peer,event:fresh)
+        guard let data = try BookRelay.open(secret:secret,peer:contact.peer,envelope:wire,now:later/1000),
+              track.accept(data,later,86_401_000), track.spot(later,86_401_000) != nil,
+              track.spot(later+50_000,86_451_000) == nil else { throw BookFailure.invalid }
+        print("PASS background positioning model after 24 simulated hours, fresh encryption and 50-second expiry")
         print("PASS LiveRelay independent Android/Swift fixture, topic separation, freshness and duplicate control")
+        let gate = WatchGate()
+        precondition(!gate.accept(received, start, 1000) && !gate.wanted(start, 1000))
+        precondition(gate.sendHello(start, 1000) && !gate.sendHello(start, 1001))
+        for signal in [WatchSignal.H1, WatchSignal.W1] {
+            let box = try BookRelay.seal(secret: secret, sender: contact.peer, event: signal.event(start))
+            let packet = try JSONEncoder().encode(["event": "message", "topic": topic, "message": box])
+            var cleanTrack = LiveTrack()
+            guard let (peer, control) = inbox.consume(packet, now: now), peer == contact.peer,
+                  signal.read(control, start) == start, !cleanTrack.accept(control, start, 1000)
+            else { throw BookFailure.invalid }
+            if signal == .H1 {
+                precondition(gate.answer(control, start, 1000) && !gate.answer(control, start, 1001))
+                precondition(!gate.wanted(start, 1000))
+            } else {
+                precondition(gate.accept(control, start, 1000) && !gate.accept(control, start + 1, 1001))
+                precondition(gate.wanted(start, 180_999) && !gate.wanted(start, 181_000))
+            }
+        }
+        print("PASS LiveWatch native encrypted H1/W1, replay rejection and 180 s viewer expiry")
     }
 }
 #endif

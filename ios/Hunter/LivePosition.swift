@@ -19,9 +19,12 @@ struct MapFix {
 struct LiveLease {
     let start: Int64
     let uptime: Int64
+    var continuous: Bool = false
     var end: Int64 { start/1000 + 900 }
+    func deadline(_ ms: Int64) -> Int64 { continuous ? ms/1000 + 50 : end }
     func active(_ nowMs: Int64, _ elapsed: Int64) -> Bool {
-        nowMs >= start && nowMs < end*1000 && elapsed >= uptime && elapsed-uptime < 900_000
+        nowMs >= start && elapsed >= uptime &&
+        (continuous || (nowMs < end*1000 && elapsed-uptime < 900_000))
     }
 }
 enum LivePosition {
@@ -35,7 +38,7 @@ enum LivePosition {
         let lat = Int64((f.latitude*1e6).rounded())
         let lon = Int64((f.longitude*1e6).rounded())
         let a = max(1,Int64(ceil(f.accuracy)))
-        return event(ms,"L1|\(ms)|\(lat)|\(lon)|\(a)|\(f.measured)|\(lease.end)")
+        return event(ms,"L1|\(ms)|\(lat)|\(lon)|\(a)|\(f.measured)|\(lease.deadline(ms))")
     }
 }
 

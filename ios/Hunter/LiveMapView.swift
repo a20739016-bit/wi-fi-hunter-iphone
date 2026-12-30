@@ -9,7 +9,63 @@ private struct MapPerson: Identifiable {
     let id: String
     let name: String
     let topic: String
-    var profile: String { String(id.prefix(8)) }
+    var profile: String { String(id.prefix(10)) }
+}
+
+// A local control. Stopping never requires opening MapKit or authorizing a new session.
+@MainActor
+struct BackgroundSharingBar: View {
+    @Environment(\.scenePhase) private var phase
+    @ObservedObject private var sender = BackgroundSharing.shared
+    @State private var recipients: [MapPerson] = []
+    @State private var chooseRecipient = false
+    private let storage: ChatArchive
+
+    init(storage: ChatArchive) { self.storage = storage }
+
+    private func showRecipients() {
+        guard phase == .active else { return }
+        recipients = sender.sharing.keys.sorted().map { id in
+            let contact = try? storage.book.find(id)
+            return MapPerson(id: id, name: contact?.name ?? "Контакт", topic: "")
+        }
+        chooseRecipient = !recipients.isEmpty
+    }
+
+    var body: some View {
+        if !sender.sharing.isEmpty {
+            HStack(spacing: 10) {
+                Button(action: showRecipients) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "location.fill")
+                            Text("Передаю в фоне · \(sender.sharing.count)")
+                            Image(systemName: "chevron.down")
+                        }.font(.footnote.bold()).foregroundColor(HunterStyle.amber)
+                        Text(sender.gpsStatus).font(.caption).foregroundColor(HunterStyle.muted)
+                            .multilineTextAlignment(.leading).lineLimit(2)
+                    }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }.buttonStyle(.plain)
+                    .accessibilityHint("Выбрать получателя и остановить показ")
+                    .confirmationDialog("Кому прекратить показ места?", isPresented: $chooseRecipient,
+                                        titleVisibility: .visible) {
+                        ForEach(recipients) { person in
+                            Button("Остановить · \(person.name) · \(person.profile)", role: .destructive) {
+                                sender.stopSharing(person.id)
+                            }
+                        }
+                        Button("Отмена", role: .cancel) {}
+                    }
+                Button("Стоп всем", role: .destructive) { sender.stopAllSharing() }
+                    .buttonStyle(.bordered).font(.footnote.bold())
+            }.padding(.horizontal, 14).padding(.vertical, 4)
+                .background(HunterStyle.night)
+                .opacity(phase == .active ? 1 : 0)
+                .onChange(of: phase) { value in
+                    if value != .active { chooseRecipient = false; recipients = [] }
+                }
+        }
+    }
 }
 
 private struct ContactPin {
@@ -50,7 +106,7 @@ struct LiveMapView: View {
     private func load() {
         guard phase == .active, !closed else { return }
         do {
-            people = try storage.book.contacts().filter { !storage.blocked($0.peer) }.map {
+            people = try storage.book.contacts().filter { !$0.secret.isEmpty && !storage.blocked($0.peer) }.map {
                 MapPerson(id: $0.peer, name: $0.name, topic: $0.topic)
             }
             problem = ""
@@ -60,7 +116,7 @@ struct LiveMapView: View {
         }
         let available = Set(people.map(\.id))
         for id in session.listening.subtracting(available) { session.listen(id, enabled: false) }
-        for id in Set(session.sharing.keys).subtracting(available) { session.stopSharing(id) }
+        // The sender validates active recipients independently, even when the map is closed.
     }
 
     private func shutDown() {
@@ -104,9 +160,9 @@ struct LiveMapView: View {
         })
     }
 
-    private func countdown(_ end: Int64) -> String {
-        let seconds = Int(max(0, end - session.now))
-        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    private func since(_ start: Int64) -> String {
+        let time = Date(timeIntervalSince1970: TimeInterval(start)).formatted(date: .omitted, time: .shortened)
+        return "с \(time)"
     }
 
     private var canvas: some View {
@@ -131,11 +187,11 @@ struct LiveMapView: View {
         if !session.sharing.isEmpty {
             Section {
                 ForEach(people.filter { session.sharing[$0.id] != nil }) { person in
-                    if let end = session.sharing[person.id] {
+                    if let start = session.sharing[person.id] {
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(person.name).font(.headline)
-                                Text("\(person.profile) · \(countdown(end))")
+                                Text("\(person.profile) · \(since(start))")
                                     .monospacedDigit().foregroundColor(HunterStyle.amber)
                             }
                             Spacer()
@@ -144,7 +200,8 @@ struct LiveMapView: View {
                         }
                     }
                 }
-            } header: { Text("Кому показываю своё место") }
+            } header: { Text("Передаю в фоне до отключения") }
+            footer: { Text("Закрытие карты и блокировка экрана не выключают показ. Его можно остановить и на главном экране.") }
         }
     }
 
@@ -171,14 +228,14 @@ struct LiveMapView: View {
                     .font(.footnote).foregroundColor(HunterStyle.muted)
             }
             Divider()
-            if let end = session.sharing[person.id] {
+            if let start = session.sharing[person.id] {
                 Button(role: .destructive) { session.stopSharing(person.id) } label: {
-                    Label("Остановить показ · \(countdown(end))", systemImage: "stop.circle.fill")
+                    Label("Остановить показ · \(since(start))", systemImage: "stop.circle.fill")
                         .monospacedDigit()
                 }.buttonStyle(.borderless)
             } else {
                 Button { pendingShare = person } label: {
-                    Label("Показать меня на 15 минут", systemImage: "location.fill")
+                    Label("Делиться до отключения", systemImage: "location.fill")
                 }.buttonStyle(.borderless).disabled(session.sharing.count >= 3)
             }
         }.font(.subheadline).padding(.vertical, 6)
@@ -209,7 +266,7 @@ struct LiveMapView: View {
                     ForEach(people) { person in contactRow(person) }
                 } header: { Text("Выберите, чьи метки принимать") }
                 footer: {
-                    Text("При свежем сигнале обновления идут примерно раз в 10–20 секунд. Без новых точек метка исчезнет за 50 секунд. Лимиты ntfy.sh и сбои сети могут прерывать обмен. При закрытии карты или сворачивании приложения передача прекращается.")
+                    Text("Приём отправляет запрос просмотра без ваших координат. Он работает только на открытой карте. При свежем сигнале обновление примерно раз в 25 секунд. Метка исчезает через 50 секунд без новых данных. iOS, сеть и лимиты ntfy.sh могут прерывать обмен.")
                 }
             }.scrollContentBackground(.hidden)
         }.background(HunterBackdrop())
@@ -245,15 +302,15 @@ struct LiveMapView: View {
             else if value == .active { load() }
         }
         .alert(item: $pendingShare) { person in
-            Alert(title: Text("Показать своё место на 15 минут?"),
-                  message: Text("Получатель — \(person.name) · \(person.profile).\n\niPhone будет автоматически определять и передавать этому контакту ваши координаты, точность и время в зашифрованном виде через ntfy.sh, пока карта открыта. Получатель может сохранить данные. Если связь пропала, после остановки метка может оставаться видимой до 50 секунд."),
-                  primaryButton: .default(Text("Показать на 15 минут")) { confirmShare(person) },
+            Alert(title: Text("Делиться до отключения?"),
+                  message: Text("Получатель — \(person.name) · \(person.profile).\n\nПоказ продолжится после закрытия карты, сворачивания приложения и блокировки экрана. Пока показ включён, iPhone определяет ваше место и показывает системный индикатор.\n\nТолько по запросу просмотра и ещё до 3 минут после него через ntfy.sh отправляются зашифрованные координаты, точность и время. При свежем сигнале обновление примерно раз в 25 секунд. Получатель может сохранить данные.\n\nОстановите показ на карте или главном экране. Метка может оставаться видимой до 50 секунд. iOS и лимиты сервиса могут прерывать обмен. После завершения процесса передача не возобновится сама."),
+                  primaryButton: .default(Text("Делиться до отключения")) { confirmShare(person) },
                   secondaryButton: .cancel(Text("Отмена")))
         }
     }
 }
 
-// Update points in place. The one-second age/countdown tick must not undo a pan or pinch.
+// Update points in place. The one-second age tick must not undo a pan or pinch.
 @MainActor
 private struct ContactMapCanvas: UIViewRepresentable {
     let pins: [ContactPin]

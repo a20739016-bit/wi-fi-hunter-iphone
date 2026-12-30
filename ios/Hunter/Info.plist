@@ -27,6 +27,7 @@
 	<array>
 		<string>bluetooth-central</string>
 		<string>bluetooth-peripheral</string>
+		<string>location</string>
 	</array>
 	<key>NSBonjourServices</key>
 	<array>
@@ -35,7 +36,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Обмен запросами и сообщениями с участниками рядом.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>На карте по вашему согласию геопозиция передаётся выбранному контакту до 15 минут. Закройте карту, чтобы остановить показ. Также используется для Wi-Fi и согласованного замера 360° до 2 минут.</string>
+	<string>Если вы включите показ выбранному контакту, геопозиция используется до отключения, в том числе в фоне и при заблокированном экране. Нажмите «Остановить всем» в приложении, чтобы прекратить передачу. Также используется для Wi-Fi и согласованного замера 360°.</string>
 
 	<key>UIApplicationSceneManifest</key>
 	<dict>

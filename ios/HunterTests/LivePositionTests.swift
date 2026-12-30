@@ -3,6 +3,40 @@ import XCTest
 @testable import Hunter
 
 final class LivePositionTests: XCTestCase {
+    func testOngoingConsentPastFifteenMinutesAndSevenDaysWithShortLivedFixes() throws {
+        let t: Int64 = 1_800_000_000_000
+        let lease = LiveLease(start:t,uptime:700,continuous:true)
+        var track = LiveTrack()
+        let intervals: [Int64] = [0,899_000,900_000,901_000,3_600_000,86_400_000,604_800_000]
+        for delta in intervals {
+            let now = t+delta, up = 700+delta
+            let sample = MapFix(latitude:38.1,longitude:21.3,accuracy:5,measured:now)
+            let e = try XCTUnwrap(LivePosition.location(sample,now,lease,up))
+            XCTAssertTrue(lease.active(now,up))
+            XCTAssertEqual(e.text.split(separator:"|").last.map(String.init),String(now/1000+50))
+            let wire = BookEvent(id:e.id,kind:e.kind,text:e.text,at:e.at,until:e.until,outgoing:false)
+            XCTAssertTrue(track.accept(wire,now,up))
+            XCTAssertNotNil(track.spot(now,up))
+            XCTAssertNil(track.spot(now+50_000,up+50_000))
+        }
+        XCTAssertFalse(lease.active(t,699))
+        XCTAssertFalse(lease.active(t-1,700))
+        XCTAssertNil(LivePosition.location(MapFix(latitude:0,longitude:0,accuracy:1,measured:t-1),t,lease,700))
+    }
+
+    func testStopAfterTwoHoursRejectsLateEncryptedPoint() throws {
+        let t: Int64 = 1_800_000_000_000
+        let now = t + 7_200_000
+        let lease = LiveLease(start:t,uptime:0,continuous:true)
+        let e = try XCTUnwrap(LivePosition.location(MapFix(latitude:1,longitude:2,accuracy:3,measured:now),now,lease,7_200_000))
+        let old = BookEvent(id:e.id,kind:e.kind,text:e.text,at:e.at,until:0,outgoing:false)
+        let s = LivePosition.stop(now+1)
+        var track = LiveTrack()
+        XCTAssertTrue(track.accept(old,now,7_200_000))
+        XCTAssertTrue(track.accept(BookEvent(id:s.id,kind:s.kind,text:s.text,at:s.at,until:0,outgoing:false),now+1,7_200_001))
+        XCTAssertFalse(track.accept(old,now+2,7_200_002))
+        XCTAssertNil(track.spot(now+3,7_200_003))
+    }
     let ms: Int64 = 1_800_000_000_000
     let up: Int64 = 123_000
     private func received(_ text: String, _ at: Int64 = 1_800_000_000) -> BookEvent {

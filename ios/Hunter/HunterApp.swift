@@ -748,6 +748,7 @@ struct ContentView: View {
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,14)
             }.padding(.vertical,10)
         }.id(tab * 3 + (model.connected ? 2 : model.running ? 1 : 0))
+        .safeAreaInset(edge:.top, spacing:0) { BackgroundSharingBar(storage: model.storage) }
         .safeAreaInset(edge:.bottom, spacing:0) { navigation }
         .onAppear { model.meet.setRadarVisible(radarVisible) }
         .onChange(of: radarVisible) { visible in model.meet.setRadarVisible(visible) }

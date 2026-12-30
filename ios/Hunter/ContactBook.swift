@@ -107,7 +107,14 @@ final class ContactBook {
         if FileManager.default.fileExists(atPath: path.path) { try FileManager.default.removeItem(at: path) }
     }
     func clearEncounters() throws { try remove(recent); lastSeen.removeAll() }
-    func delete(_ peer: String) throws { try remove(file(peer)) }
+    private func cancelSharing(_ peer: String) {
+        NotificationCenter.default.post(name: .hunterCancelLocation, object: peer)
+    }
+    func delete(_ peer: String) throws {
+        let url = try file(peer)
+        cancelSharing(peer)
+        try remove(url)
+    }
     private func save(_ c: BookContact) throws {
         guard !archive.blocked(c.peer), hex(c.selfId), c.selfId != c.peer,
               Data(base64Encoded: c.secret)?.count == 32 else { throw BookFailure.invalid }
@@ -116,6 +123,7 @@ final class ContactBook {
     func remember(_ peer: String, link: BookLink, topic: String) throws {
         let existing = try find(peer)
         let old = existing?.secret == link.secret && existing?.selfId == link.selfId ? existing : nil
+        if existing != nil && old == nil { cancelSharing(peer) }
         let t = now()
         try save(BookContact(peer: peer, selfId: link.selfId, name: old?.name ?? bookName(link.name),
                              topic: topic, at: t, secret: link.secret, events: old?.events ?? [], since: old?.since ?? t))
@@ -162,4 +170,8 @@ final class ContactBook {
         let merged = compact(c.events + events.filter { $0.valid(t) && $0.at >= c.since-300 },t)
         if c.events != merged { c.events = merged; try save(c) }
     }
+}
+
+extension Notification.Name {
+    static let hunterCancelLocation = Notification.Name("org.nearbyhunter.prototype.cancelLocation")
 }

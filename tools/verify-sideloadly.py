@@ -36,10 +36,14 @@ def check_background_modes(info):
     if int(build) < 41:
         return
     expected = ["bluetooth-central", "bluetooth-peripheral"]
+    if int(build) >= 56:
+        expected.append("location")
+        if "в фоне" not in info.get("NSLocationWhenInUseUsageDescription",""):
+            raise ValueError("Missing explanation of active background location sharing")
     modes = info.get("UIBackgroundModes")
     if not isinstance(modes, list) or len(modes) != len(expected) or not all(m in modes for m in expected):
-        raise ValueError("Expected exactly bluetooth-central and bluetooth-peripheral in UIBackgroundModes")
-    print("PASS iOS background modes limited to bluetooth-central and bluetooth-peripheral")
+        raise ValueError("Unexpected UIBackgroundModes. Required " + ", ".join(expected))
+    print("PASS iOS background modes " + ", ".join(expected))
 
 
 def inspect(path):
