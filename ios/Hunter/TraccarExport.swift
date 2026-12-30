@@ -22,10 +22,17 @@ import UIKit
 import CoreLocation
 import Foundation
 
+private let hunterOsmAnd = hunterProfileOrigin + "/osmand"
+private let hunterPointNotice = "Только администратор WI FI охотника увидит ваши координаты в кабинете в течение 15 минут. Точка не добавляется в анкету."
+
 private struct TraccarDestination: Identifiable {
     let id = UUID()
     let url: URL
     let device: String
+    let cloud: Bool
+    var disclosure: String {
+        cloud ? hunterPointNotice : "Администратор вашего сервера Traccar увидит координаты и может их сохранить."
+    }
 
     init?(_ address: String, _ key: String) {
         let value = address.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -42,6 +49,12 @@ private struct TraccarDestination: Identifiable {
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
               parts.path.split(separator:"/").allSatisfy({ $0 != "." && $0 != ".." }),
               let endpoint = parts.url else { return nil }
+        let builtIn = "https://" + host.lowercased() == hunterProfileOrigin && (parts.port ?? 443) == 443 && parts.path == "/osmand"
+        if builtIn {
+            guard key == identifier, key.utf8.count == 16,
+                  key.range(of:#"^[A-Z0-9]{16}$"#,options:.regularExpression) != nil else { return nil }
+        }
+        cloud = builtIn
         url = endpoint
         device = identifier
     }
@@ -156,7 +169,7 @@ private struct TraccarDestination: Identifiable {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @StateObject private var sender = TraccarSender()
-    @State private var address = ""
+    @State private var address = hunterOsmAnd
     @State private var device = ""
     @State private var proposed: TraccarDestination?
 
@@ -166,18 +179,18 @@ private struct TraccarDestination: Identifiable {
                 Section {
                     TextField("https://server.example/osmand",text:$address)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("ID устройства",text:$device)
+                    TextField("Код из 16 знаков или ID в Traccar",text:$device)
                         .keyboardType(.asciiCapable).textInputAutocapitalization(.never).autocorrectionDisabled()
                 } header: { Text("Приёмник OsmAnd") }
                 footer: {
-                    Text("Укажите доверенный HTTPS-адрес без логина, параметров и фрагмента. ID от 1 до 64 знаков, латинские буквы, цифры, дефис или подчёркивание.")
+                    Text("По умолчанию выбран совместимый приёмник WI FI охотника. Введите код из раздела «Разовая точка» в кабинете. Нужны 16 заглавных латинских букв или цифр без пробелов.\n\nДля своего Traccar замените адрес на приёмник OsmAnd и введите ID устройства.")
                 }.disabled(sender.busy)
                 Section {
-                    Text("Сервер увидит ID, координаты вашего iPhone, время замера, точность и IP-адрес. Он может сохранить эти сведения. Имя, контакты и чужие точки не передаются.")
+                    Text("Сервер увидит введённый код или ID, координаты вашего iPhone, время замера, точность и IP-адрес. Имя, контакты и чужие точки не передаются.")
                         .font(.subheadline)
                     Button {
                         guard let target = TraccarDestination(address,device) else {
-                            sender.note = "Проверьте HTTPS-адрес и ID устройства."
+                            sender.note = "Проверьте HTTPS-адрес и одноразовый код или ID устройства."
                             return
                         }
                         proposed = target
@@ -196,7 +209,7 @@ private struct TraccarDestination: Identifiable {
             } }
             .alert(item:$proposed) { target in
                 Alert(title:Text("Передать свою геопозицию один раз?"),
-                      message:Text("\(target.url.absoluteString)\nID \(target.device)\n\nСервер получит ваши координаты, время и точность замера."),
+                      message:Text("\(target.url.absoluteString)\n\n\(target.disclosure)\n\nСервер получит введённый код или ID, ваши координаты, время и точность замера."),
                       primaryButton:.default(Text("Передать")) { if phase == .active { sender.send(target) } },
                       secondaryButton:.cancel(Text("Отмена")))
             }
@@ -207,7 +220,7 @@ private struct TraccarDestination: Identifiable {
                 if sender.busy { sender.cancel() }
             }
         }
-        .onDisappear { sender.cancel(); address = ""; device = ""; proposed = nil }
+        .onDisappear { sender.cancel(); address = hunterOsmAnd; device = ""; proposed = nil }
     }
 }
 #endif

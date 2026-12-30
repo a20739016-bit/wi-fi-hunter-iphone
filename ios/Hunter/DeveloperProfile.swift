@@ -2,6 +2,8 @@
 import SwiftUI
 import UIKit
 
+let hunterProfileOrigin = "https://wifi-hunter-console-59.stripylabel6.chatgpt.site"
+
 /// Independent of the discovery profile, saved contacts and location sharing.
 @MainActor final class DeveloperProfile: ObservableObject {
     static let shared = DeveloperProfile()
@@ -28,7 +30,7 @@ import UIKit
     @Published private(set) var ready = false
     @Published private(set) var note = ""
     @Published var draft = Draft()
-    @Published var address = ""
+    @Published var address = hunterProfileOrigin
     @Published var consent = false
     @Published var activity = false
     var linked: Bool { local.access != nil }
@@ -40,7 +42,7 @@ import UIKit
         let today = calendar.startOfDay(for: Date())
         return calendar.dateComponents([.day], from: calendar.startOfDay(for: Date(timeIntervalSince1970: 0)), to: today).day ?? 0
     }
-    private var version: String { Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.31.0" }
+    private var version: String { Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.32.0" }
     private func file() throws -> URL {
         let root = try FileManager.default.url(for:.applicationSupportDirectory, in:.userDomainMask,
                                                 appropriateFor:nil, create:true)
@@ -65,7 +67,7 @@ import UIKit
                     local = try JSONDecoder().decode(Local.self, from:Data(contentsOf:path))
                 }
                 draft = local.draft
-                address = local.access?.origin ?? ""
+                address = local.access?.origin ?? hunterProfileOrigin
                 consent = local.submitted && !deleting
                 activity = local.activity && !deleting
                 ready = true
@@ -129,7 +131,13 @@ import UIKit
         guard let url = URL(string:(try origin(base)) + path) else { throw Problem("Проверьте адрес сервера.") }
         var req = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:15)
         req.httpMethod = method
-        if let token { req.setValue("Bearer " + token,forHTTPHeaderField:"Authorization") }
+        if let token {
+            if let host = url.host, "https://" + host.lowercased() == hunterProfileOrigin, (url.port ?? 443) == 443 {
+                req.setValue(token,forHTTPHeaderField:"X-Hunter-Token")
+            } else {
+                req.setValue("Bearer " + token,forHTTPHeaderField:"Authorization")
+            }
+        }
         if let body {
             req.httpBody = try JSONSerialization.data(withJSONObject:body)
             req.setValue("application/json",forHTTPHeaderField:"Content-Type")
@@ -163,7 +171,7 @@ import UIKit
         guard names.allSatisfy({ $0.unicodeScalars.count <= 64 }) else {
             throw Problem("Для имени, отчества и псевдонима допускается до 64 символов на поле.")
         }
-        guard phone.isEmpty || phone.range(of:#"^\+[0-9]{8,15}$"#,options:.regularExpression) != nil else {
+        guard phone.isEmpty || phone.range(of:#"^\+[1-9][0-9]{7,14}$"#,options:.regularExpression) != nil else {
             throw Problem("Укажите + и от 8 до 15 цифр без пробелов или оставьте телефон пустым.")
         }
         guard tags.count <= 10, tags.allSatisfy({ $0.unicodeScalars.count <= 40 }) else {
@@ -229,7 +237,7 @@ import UIKit
             local.submitted = false
             local.draft = Draft()
             draft = Draft()
-            address = ""
+            address = hunterProfileOrigin
             try save()
             note = "Доступ прекращён. Анкета и ключ удалены с телефона."
         } catch { note = "Удаление не подтверждено. Отправка остановлена. Повторите отзыв при подключении." }
@@ -250,6 +258,7 @@ import UIKit
             } else {
                 TextField("https://server.example",text:$profile.address)
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Text("Адрес можно изменить. Запросите код через «Подключить устройство» у администратора выбранного сервера.").font(.footnote)
                 SecureField("Одноразовый код из 12 знаков",text:$code)
                     .textInputAutocapitalization(.characters).autocorrectionDisabled()
             }
