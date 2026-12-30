@@ -74,7 +74,7 @@ struct ContactBookView: View {
     @State private var query = ""
     @State private var showingEncounters = false
     @State private var clearing = false
-    @State private var error = ""
+    @State private var bookError = ""
 
     private var filteredContacts: [BookContact] {
         let term = bookTrim(query)
@@ -99,11 +99,11 @@ struct ContactBookView: View {
         do {
             contacts = try model.storage.book.contacts().filter { !model.storage.blocked($0.peer) }
             encounters = try model.storage.book.encounters()
-            error = ""
+            bookError = ""
         } catch {
             contacts = []
             encounters = []
-            error = "Не удалось открыть записную книгу. Разблокируйте устройство и повторите попытку."
+            bookError = "Не удалось открыть записную книгу. Разблокируйте устройство и повторите попытку."
         }
     }
     private func clear() {
@@ -111,7 +111,7 @@ struct ContactBookView: View {
             try model.storage.book.clearEncounters()
             model.bookChanged()
             reload()
-        } catch { error = "Не удалось очистить встречи." }
+        } catch { bookError = "Не удалось очистить встречи." }
     }
 
     private var peopleSection: some View {
@@ -182,7 +182,7 @@ struct ContactBookView: View {
                     Text("Контакты").tag(false)
                     Text("Встречи").tag(true)
                 }.pickerStyle(.segmented).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-                if !error.isEmpty { Text(error).foregroundColor(HunterStyle.amber) }
+                if !bookError.isEmpty { Text(bookError).foregroundColor(HunterStyle.amber) }
                 if showingEncounters { encountersSection } else { peopleSection }
             }.scrollContentBackground(.hidden).background(HunterBackdrop())
                 .navigationTitle("Записная книга")
