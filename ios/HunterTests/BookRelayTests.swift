@@ -41,6 +41,71 @@ final class BookRelayTests: XCTestCase {
         XCTAssertThrowsError(try BookRelay.topic(secret: String(secret.dropLast())))
     }
 
+    private func contact(_ f: [String:String], reversed: Bool = false,
+                         since: Int64? = nil) -> BookContact {
+        BookContact(peer: f[reversed ? "peer" : "sender"]!, selfId: f[reversed ? "sender" : "peer"]!,
+                    name: "Test", topic: "Test", at: t, secret: f["secret"]!, events: [], since: since ?? t)
+    }
+
+    func testChatFrameMatchesPairOnlyAndCanBeAcknowledgedAgain() throws {
+        let f = try fixture(), e = event()
+        let local = contact(f), remote = contact(f, reversed: true)
+        let request = try BookWire.publication(contact: remote, event: e, now: t)
+        let path = "router.metapage.io/hunter-chat-v2-" + f["topic"]!
+        XCTAssertEqual(request.url?.absoluteString, "https://" + path)
+        XCTAssertEqual(try BookWire.endpoint(f["topic"]!, socket: true).absoluteString, "wss://" + path)
+        XCTAssertThrowsError(try BookWire.endpoint("../" + f["topic"]!, socket: true))
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Cache-Control"), "no-store")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/octet-stream")
+        let wire = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+        XCTAssertFalse(wire.contains(e.text))
+        XCTAssertNil(BookWire.decode(wire, contact: remote, now: t))
+        XCTAssertNil(BookWire.decode(wire, contact: contact(f, since: t + 301), now: t + 301))
+        for _ in 0..<2 {
+            let data = try XCTUnwrap(BookWire.decode(wire, contact: local, now: t + 86_400))
+            XCTAssertEqual(data.id, e.id)
+            XCTAssertFalse(data.outgoing)
+            XCTAssertEqual(BookWire.ack(data.id).id, e.id)
+        }
+    }
+
+    func testEncryptedReceiptsAndHelloHaveNoChatBodyAndExpire() throws {
+        let f = try fixture(), c = contact(f, since: 1)
+        for signal in [BookWire.ack(event().id), BookWire.hello(), BookWire.pushAck(event().id)] {
+            XCTAssertFalse(signal.valid(signal.at))
+            let wire = try BookRelay.seal(secret: c.secret, sender: c.peer, event: signal)
+            let current = try XCTUnwrap(BookWire.decode(wire, contact: c, now: signal.at + 300))
+            XCTAssertEqual(current.kind, signal.kind)
+            XCTAssertEqual(current.id, signal.id)
+            XCTAssertEqual(current.text, "")
+            XCTAssertNil(BookWire.decode(wire, contact: c, now: signal.at + 301))
+            XCTAssertNil(BookWire.decode(wire, contact: c, now: signal.at - 301))
+            XCTAssertThrowsError(try BookWire.publication(contact: c, event: signal, now: signal.at + 301))
+            XCTAssertThrowsError(try BookRelay.seal(secret: c.secret, sender: c.peer, event: event(signal.kind)))
+        }
+    }
+
+    func testPushControlsStayOutOfHistoryAndExpire() throws {
+        let f = try fixture(), c = contact(f, since: 1)
+        let key = String(Data(repeating: 4, count: 65).base64EncodedString().dropLast())
+        let json = ["endpoint":"https://web.push.apple.com/fake", "key":key, "p256dh":key, "auth":"fake"]
+        let raw = String(decoding: try JSONEncoder().encode(json), as: UTF8.self)
+        for signal in [BookWire.vapid(key), BookWire.push(raw), BookWire.push("-")] {
+            let wire = try BookRelay.seal(secret: c.secret, sender: c.peer, event: signal)
+            XCTAssertFalse(signal.valid(signal.at))
+            let received = try XCTUnwrap(BookWire.decode(wire,contact:c,now:signal.at+300))
+            XCTAssertEqual(received.text,signal.text)
+            XCTAssertNil(BookWire.decode(wire,contact:c,now:signal.at+301))
+            let data = try JSONEncoder().encode(["event":"message","topic":f["topic"]!,"message":wire])
+            XCTAssertTrue(try BookRelay.decodePoll(secret:c.secret,peer:c.peer,data:data,now:signal.at).isEmpty)
+        }
+        for signal in [BookWire.vapid(key+"="), BookWire.vapid(String(repeating:"A",count:87)),
+                       BookWire.push("{}"), BookWire.push(String(repeating:"x",count:1601)), BookWire.push("[]")] {
+            XCTAssertThrowsError(try BookRelay.seal(secret:c.secret,sender:c.peer,event:signal))
+        }
+    }
+
     func testTamperedAndOversizedEnvelopes() throws {
         let f = try fixture()
         let secret = f["secret"]!, sender = f["sender"]!, sample = f["envelope"]!

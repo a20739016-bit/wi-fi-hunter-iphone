@@ -202,6 +202,91 @@ final class ContactBookTests: XCTestCase {
         XCTAssertFalse(saved.events.contains { $0.text == "Музей" })
     }
 
+    func testPendingSurvivesRestartDirectionCollisionAndRepeatedAcknowledgement() throws {
+        try one.book.remember(bob, link: link, topic: "кофе")
+        let sent = try BookEvent.create(kind: "text", text: "Важная строка")
+        let remote = BookEvent(id: sent.id, kind: "text", text: "Ответ", at: sent.at, until: 0, outgoing: false)
+        try one.book.queue(bob, event: sent)
+        try one.book.queue(bob, event: sent)
+        XCTAssertThrowsError(try one.book.queue(bob, event: remote))
+        try one.book.merge(bob, events: [remote,remote])
+        try one.book.rename(bob, name: "Борис")
+        try one.book.remember(bob, link: link, topic: "Другая встреча")
+        let reopened = ChatArchive(directory: one.directory)
+        try reopened.book.acknowledge(bob, id: UUID().uuidString.lowercased())
+        let waiting = try XCTUnwrap(reopened.book.find(bob))
+        XCTAssertEqual(waiting.pending, [sent.id])
+        XCTAssertEqual(waiting.events.filter { $0.outgoing }, [sent])
+        XCTAssertEqual(waiting.events.filter { !$0.outgoing }, [remote])
+        try reopened.book.acknowledge(bob, id: sent.id)
+        try reopened.book.acknowledge(bob, id: sent.id)
+        try reopened.book.queue(bob, event: sent)
+        let done = try XCTUnwrap(one.book.find(bob))
+        XCTAssertTrue(done.pending.isEmpty)
+        XCTAssertEqual(done.events.count,2)
+    }
+
+    func testPendingTextSurvivesMoreThanFiveHundredNewerMessages() throws {
+        let t = bookNow()
+        let book = ContactBook(one, now: { t })
+        try book.remember(bob, link: link, topic: "кофе")
+        let sent = try BookEvent.create(kind: "text", text: "Жду")
+        try book.queue(bob, event: sent)
+        let incoming = (0..<510).map { i in
+            BookEvent(id: UUID().uuidString.lowercased(), kind: "text", text: String(i),
+                      at: sent.at + 1, until: 0, outgoing: false)
+        }
+        try book.merge(bob, events: incoming)
+        let reopened = ContactBook(one, now: { t })
+        let saved = try XCTUnwrap(reopened.find(bob))
+        XCTAssertEqual(saved.events.count,501)
+        XCTAssertEqual(saved.pending,[sent.id])
+        XCTAssertTrue(saved.events.contains(sent))
+        try reopened.acknowledge(bob,id: sent.id)
+        let done = try XCTUnwrap(book.find(bob))
+        XCTAssertTrue(done.pending.isEmpty)
+        XCTAssertEqual(done.events.count,500)
+    }
+
+    func testPendingPlaceExpiresOrIsSupersededAndNewKeyDoesNotInheritQueue() throws {
+        var t = bookNow()
+        let book = ContactBook(one, now: { t })
+        try book.remember(bob, link: link, topic: "кофе")
+        func make(_ kind: String, _ text: String) -> BookEvent {
+            BookEvent(id: UUID().uuidString.lowercased(), kind: kind, text: text,
+                      at: t, until: kind == "place" ? t+3600 : 0, outgoing: true)
+        }
+        let place = make("place","Парк")
+        let clear = make("clear","")
+        try book.queue(bob, event: place)
+        try book.queue(bob, event: clear)
+        try book.acknowledge(bob, id: place.id)
+        let cleared = try XCTUnwrap(book.find(bob))
+        XCTAssertEqual(cleared.pending,[clear.id])
+        XCTAssertEqual(cleared.events,[clear])
+        t += 1
+        try book.queue(bob, event: make("place","Парк"))
+        t += 3600
+        let expired = try XCTUnwrap(book.find(bob))
+        XCTAssertTrue(expired.pending.isEmpty)
+        XCTAssertEqual(expired.events.first?.kind,"clear")
+        try book.queue(bob, event: make("text","Только для старой пары"))
+        let inbox = one.directory.appendingPathComponent(bob + ".book-inbox")
+        try one.write(Data([1]), to: inbox)
+        let replacement = BookLink(selfId: alice, name: "Борис",
+                                   secret: Data(repeating: 7,count: 32).base64EncodedString())
+        try book.remember(bob,link: replacement,topic: "Чай")
+        let fresh = try XCTUnwrap(book.find(bob))
+        XCTAssertTrue(fresh.events.isEmpty && fresh.pending.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
+        try one.write(Data([2]), to: inbox)
+        try book.queue(bob, event: make("text","Стирается при блокировке"))
+        try one.block(bob)
+        try book.acknowledge(bob, id: place.id)
+        XCTAssertNil(try book.find(bob))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
+    }
+
     func testValidationAndLifetimeBoundaries() throws {
         XCTAssertEqual(try bookName("  "), "Участник")
         XCTAssertThrowsError(try bookName(String(repeating: "🙂", count: 17)))

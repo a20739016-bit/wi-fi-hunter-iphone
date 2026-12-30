@@ -53,6 +53,24 @@ struct BookContact: Codable, Equatable {
     let secret: String
     var events: [BookEvent]
     let since: Int64
+    // Missing in v1 archives. Existing history is not an implicit authorization to resend.
+    private var pendingIDs: [String]?
+    var pending: [String] {
+        get { pendingIDs ?? [] }
+        set { pendingIDs = newValue.isEmpty ? nil : newValue }
+    }
+    init(peer: String, selfId: String, name: String, topic: String, at: Int64, secret: String,
+         events: [BookEvent], since: Int64, pending: [String] = []) {
+        self.peer = peer
+        self.selfId = selfId
+        self.name = name
+        self.topic = topic
+        self.at = at
+        self.secret = secret
+        self.events = events
+        self.since = since
+        self.pendingIDs = pending.isEmpty ? nil : pending
+    }
     func place(outgoing: Bool) -> BookEvent? {
         guard let last = events.last(where: { $0.outgoing == outgoing && $0.kind != "text" }),
               last.kind == "place", last.until > bookNow() else { return nil }
@@ -61,6 +79,8 @@ struct BookContact: Codable, Equatable {
 }
 
 final class ContactBook {
+    private static let historyLimit = 500
+    private static let outboxLimit = 500
     private unowned let archive: ChatArchive
     private let now: () -> Int64
     private var lastSeen = Set<String>()
@@ -107,12 +127,14 @@ final class ContactBook {
         if FileManager.default.fileExists(atPath: path.path) { try FileManager.default.removeItem(at: path) }
     }
     func clearEncounters() throws { try remove(recent); lastSeen.removeAll() }
-    private func cancelSharing(_ peer: String) {
+    private func cancelSharing(_ peer: String) throws {
         NotificationCenter.default.post(name: .hunterCancelLocation, object: peer)
+        try remove(archive.directory.appendingPathComponent(peer + ".book-inbox"))
+        try remove(archive.directory.appendingPathComponent(peer + ".book-wake"))
     }
     func delete(_ peer: String) throws {
         let url = try file(peer)
-        cancelSharing(peer)
+        try cancelSharing(peer)
         try remove(url)
     }
     private func save(_ c: BookContact) throws {
@@ -123,18 +145,20 @@ final class ContactBook {
     func remember(_ peer: String, link: BookLink, topic: String) throws {
         let existing = try find(peer)
         let old = existing?.secret == link.secret && existing?.selfId == link.selfId ? existing : nil
-        if existing != nil && old == nil { cancelSharing(peer) }
+        if existing != nil && old == nil { try cancelSharing(peer) }
         let t = now()
         try save(BookContact(peer: peer, selfId: link.selfId, name: old?.name ?? bookName(link.name),
-                             topic: topic, at: t, secret: link.secret, events: old?.events ?? [], since: old?.since ?? t))
+                             topic: topic, at: t, secret: link.secret, events: old?.events ?? [], since: old?.since ?? t,
+                             pending: old?.pending ?? []))
     }
     func find(_ peer: String) throws -> BookContact? {
         let path = try file(peer)
         guard !archive.blocked(peer), var c = try read(BookContact.self, path) else { return nil }
-        guard c.peer == peer, c.events.count <= 502 else { throw BookFailure.invalid }
+        guard c.peer == peer, c.events.count <= Self.historyLimit + Self.outboxLimit + 2,
+              c.pending.count <= Self.outboxLimit + 1 else { throw BookFailure.invalid }
         let t = now()
         if c.events.contains(where: { $0.kind == "place" && $0.until <= t }) {
-            c.events = compact(c.events,t)
+            try compact(&c,t)
             try save(c)
         }
         return c
@@ -147,28 +171,60 @@ final class ContactBook {
         c.name = try bookName(name)
         try save(c)
     }
-    private func compact(_ rows: [BookEvent], _ t: Int64) -> [BookEvent] {
+    private func compact(_ c: inout BookContact, _ t: Int64) throws {
         var seen = Set<String>()
-        let all = rows.filter { seen.insert($0.id + ($0.outgoing ? "s" : "r")).inserted }
+        let all = c.events.filter { seen.insert($0.id + ($0.outgoing ? "s" : "r")).inserted }
         func before(_ x: BookEvent, _ y: BookEvent) -> Bool {
             if x.at != y.at { return x.at < y.at }
             if (x.kind == "clear") != (y.kind == "clear") { return y.kind == "clear" }
             return x.id < y.id
         }
+        let pending = Set(c.pending)
+        // Keep outstanding sends outside the rolling window of confirmed history.
+        let queued = all.filter { $0.outgoing && $0.kind == "text" && pending.contains($0.id) }
+        guard queued.count <= Self.outboxLimit else { throw BookFailure.invalid }
+        var keep = Set(queued.map(\.id))
         let controls = [true,false].compactMap { side -> BookEvent? in
             guard let last = all.filter({ $0.outgoing == side && $0.kind != "text" }).max(by: before) else { return nil }
             if last.kind == "place", last.until <= t {
                 return BookEvent(id: last.id, kind: "clear", text: "", at: last.at, until: 0, outgoing: side)
             }
+            if side && pending.contains(last.id) { keep.insert(last.id) }
             return last
         }
-        return Array(all.filter { $0.kind == "text" }.sorted(by: before).suffix(500)) + controls
+        let history = all.filter { $0.kind == "text" && !($0.outgoing && pending.contains($0.id)) }
+            .sorted(by: before).suffix(Self.historyLimit)
+        c.events = (Array(history) + queued).sorted(by: before) + controls
+        c.pending = c.pending.filter { keep.contains($0) }
     }
     func merge(_ peer: String, events: [BookEvent]) throws {
         guard var c = try find(peer) else { throw BookFailure.missing }
         let t = now()
-        let merged = compact(c.events + events.filter { $0.valid(t) && $0.at >= c.since-300 },t)
-        if c.events != merged { c.events = merged; try save(c) }
+        let original = c
+        c.events += events.filter { $0.valid(t) && $0.at >= original.since-300 }
+        try compact(&c,t)
+        if c != original { try save(c) }
+    }
+    func queue(_ peer: String, event: BookEvent) throws {
+        guard var c = try find(peer) else { throw BookFailure.missing }
+        let t = now()
+        guard event.outgoing, event.valid(t), event.at >= c.since - 300,
+              event.kind != "place" || event.until > t else { throw BookFailure.invalid }
+        if let old = c.events.first(where: { $0.outgoing && $0.id == event.id }) {
+            guard old == event else { throw BookFailure.invalid }
+            return
+        }
+        c.events.append(event)
+        c.pending.append(event.id)
+        try compact(&c,t)
+        guard c.pending.contains(event.id) else { throw BookFailure.invalid }
+        try save(c)
+    }
+    func acknowledge(_ peer: String, id: String) throws {
+        guard var c = try find(peer), c.pending.contains(id) else { return }
+        c.pending.removeAll { $0 == id }
+        try compact(&c,now())
+        try save(c)
     }
 }
 

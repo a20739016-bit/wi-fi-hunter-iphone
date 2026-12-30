@@ -229,128 +229,12 @@ struct ContactBookView: View {
                     Button("Отмена", role: .cancel) {}
                 }
         }.tint(HunterStyle.cyan)
-            .safeAreaInset(edge: .top, spacing: 0) { BackgroundSharingBar(storage: model.storage) }
+            .safeAreaInset(edge: .top, spacing: 0) { VStack(spacing:0) { BackgroundSharingBar(storage: model.storage); BookChatBar() } }
             .opacity(phase == .active ? 1 : 0)
             .background(HunterStyle.night.ignoresSafeArea())
             .fullScreenCover(isPresented: $showingMap, onDismiss: reload) {
                 LiveMapView(storage: model.storage)
             }
-    }
-}
-
-// One instance per visible conversation. Nothing is scheduled by the list,
-// by a nearby match, or by granting local contact storage permission.
-@MainActor
-private final class BookExchange: ObservableObject {
-    @Published private(set) var contact: BookContact?
-    @Published private(set) var archive: SavedChat?
-    @Published private(set) var allowed = false
-    @Published private(set) var busy = false
-    @Published var note = ""
-    @Published var message = ""
-    @Published var placeDraft = ""
-    private var operation: Task<Void, Never>?
-    private var generation = UUID()
-
-    func load(_ storage: ChatArchive, _ peer: String) {
-        do {
-            guard !storage.blocked(peer), let current = try storage.book.find(peer) else {
-                stop()
-                contact = nil
-                archive = nil
-                note = "Контакт больше недоступен."
-                return
-            }
-            if let previous = contact, previous.secret != current.secret { stop() }
-            contact = current
-            archive = try storage.load(peer)
-        } catch { note = "Не удалось открыть сохранённые данные." }
-    }
-
-    func allow() {
-        guard contact != nil, UIApplication.shared.applicationState == .active else { return }
-        allowed = true
-        note = ""
-    }
-
-    func stop() {
-        generation = UUID()
-        operation?.cancel()
-        operation = nil
-        busy = false
-        allowed = false
-    }
-
-    func send(_ kind: String, _ text: String, storage: ChatArchive) {
-        guard allowed, !busy else { return }
-        do {
-            let event = try BookEvent.create(kind: kind, text: bookTrim(text))
-            exchange(storage: storage, event: event)
-        } catch { note = "Проверьте длину и содержимое текста." }
-    }
-
-    func exchange(storage: ChatArchive, event: BookEvent? = nil) {
-        guard allowed, !busy, let current = contact,
-              UIApplication.shared.applicationState == .active else { return }
-        let token = generation
-        let peer = current.peer
-        busy = true
-        operation = Task { @MainActor [weak self] in
-            guard let self, self.allowed, token == self.generation, !Task.isCancelled else { return }
-            defer {
-                if self.generation == token {
-                    self.busy = false
-                    self.operation = nil
-                }
-            }
-            do {
-                guard UIApplication.shared.applicationState == .active,
-                      !storage.blocked(peer), try storage.book.find(peer)?.secret == current.secret else {
-                    self.stop()
-                    self.note = "Интернет-обмен остановлен."
-                    return
-                }
-                let events: [BookEvent]
-                if let event {
-                    try await BookRelay.publish(secret: current.secret, sender: current.selfId, event: event)
-                    events = [event]
-                } else {
-                    events = try await BookRelay.fetch(secret: current.secret, peer: peer)
-                }
-                guard !Task.isCancelled, self.allowed, self.generation == token,
-                      UIApplication.shared.applicationState == .active else { return }
-                guard !storage.blocked(peer), try storage.book.find(peer)?.secret == current.secret else {
-                    self.stop()
-                    self.contact = nil
-                    self.note = "Контакт изменился. Откройте его заново."
-                    return
-                }
-                do {
-                    if !events.isEmpty { try storage.book.merge(peer, events: events) }
-                    self.contact = try storage.book.find(peer)
-                } catch {
-                    self.note = event == nil ? "Не удалось сохранить обновление." :
-                        "Сервис принял данные, но сохранить их на этом устройстве не удалось."
-                    return
-                }
-                switch event?.kind {
-                case "text":
-                    self.message = ""
-                    self.note = "Сервис принял сообщение. Доставка собеседнику не подтверждена."
-                case "place":
-                    self.placeDraft = ""
-                    self.note = "Место отправлено выбранному контакту на один час."
-                case "clear":
-                    self.note = "Команда отправлена. Место исчезнет у собеседника после обновления."
-                default:
-                    self.note = "Обновлено в " + Date().formatted(date: .omitted, time: .shortened)
-                }
-            } catch {
-                guard !Task.isCancelled, self.generation == token else { return }
-                self.note = event == nil ? "Обновление не удалось. Проверьте интернет." :
-                    "Отправка не подтверждена. Проверьте интернет и обновите диалог."
-            }
-        }
     }
 }
 
@@ -361,7 +245,7 @@ private struct BookContactDetail: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var openURL
-    @StateObject private var exchange = BookExchange()
+    @StateObject private var exchange: BookExchange
     @State private var rename = ""
     @State private var prompt: Prompt?
     @State private var visible = false
@@ -369,13 +253,15 @@ private struct BookContactDetail: View {
     init(model: NearbyModel, peer: String) {
         self.model = model
         self.peer = peer
+        _exchange = StateObject(wrappedValue: BookChats.shared.sessions[peer] ?? BookExchange())
     }
 
     private enum Prompt: Identifiable {
-        case consent, block, delete, share(String), stopPlace, map(BookEvent)
+        case consent, background, block, delete, share(String), stopPlace, map(BookEvent)
         var id: String {
             switch self {
             case .consent: return "consent"
+            case .background: return "background"
             case .block: return "block"
             case .delete: return "delete"
             case .share: return "share"
@@ -385,7 +271,6 @@ private struct BookContactDetail: View {
         }
     }
     private var activeChat: Bool { model.connected && model.session?.contact == peer }
-    private var canPoll: Bool { visible && phase == .active && exchange.allowed }
     private var nextExpiry: Int64? {
         exchange.contact?.events.filter { $0.kind == "place" }.map(\.until).min()
     }
@@ -435,10 +320,14 @@ private struct BookContactDetail: View {
         let cancel = Alert.Button.cancel(Text("Отмена"))
         let name = exchange.contact?.name ?? "Контакт"
         switch action {
-        case .consent:
-            return Alert(title: Text("Разрешить интернет-обмен?"),
-                         message: Text("Контакт «\(name)». Через ntfy.sh передаются зашифрованные данные. Сервис видит IP-адрес, время и канал. Сообщения могут пропасть. Обновление каждые 20 секунд, пока открыт этот диалог. При выходе разрешение сбрасывается."),
-                         primaryButton: .default(Text("Разрешить до выхода")) { exchange.allow() },
+        case .consent, .background:
+            let background = action.id == "background"
+            let info = background
+                ? "Обмен продолжится после выхода из чата, пока iOS позволяет приложению работать. При блокировке возможны паузы. Уведомления не показывают текст. Отключите обмен в чате или на главном экране."
+                : "Обмен остановится при закрытии диалога или переходе в фон."
+            return Alert(title: Text(background ? "Включить чат в фоне?" : "Открыть интернет-чат?"),
+                         message: Text("Контакт «\(name)». Сообщения и указанные вручную места шифруются на телефоне. router.metapage.io видит IP-адрес, время и канал. Сервер не хранит историю. Неподтверждённые сообщения повторно отправятся при подключении. Если собеседник подключил оповещения iPhone, зашифрованная копия может уйти через Apple.\n\n" + info),
+                         primaryButton: .default(Text(background ? "Включить в фоне" : "Только здесь")) { exchange.allow(background:background) },
                          secondaryButton: cancel)
         case .share(let place):
             return Alert(title: Text("Показать место на час?"),
@@ -448,7 +337,7 @@ private struct BookContactDetail: View {
                          }, secondaryButton: cancel)
         case .stopPlace:
             return Alert(title: Text("Скрыть текст места встречи?"),
-                         message: Text("Собеседник увидит изменение при обновлении. Это не гарантирует удаление с сервера или со снимков экрана. Передача координат на карте управляется отдельно."),
+                         message: Text("Собеседник увидит изменение при обновлении. Получатель может сохранить сведения до отзыва. Передача координат на карте управляется отдельно."),
                          primaryButton: .default(Text("Остановить")) {
                              exchange.send("clear", "", storage: model.storage)
                          }, secondaryButton: cancel)
@@ -489,9 +378,18 @@ private struct BookContactDetail: View {
     private var online: some View {
         Section {
             if exchange.allowed {
-                Button { exchange.exchange(storage: model.storage) } label: {
+                Text(exchange.status).font(.footnote).foregroundColor(HunterStyle.cyan)
+                if let waiting = exchange.contact?.pending.count, waiting > 0 {
+                    Label("Ожидают подтверждения · \(waiting)",systemImage:"clock").font(.footnote)
+                }
+                if !exchange.backgroundAllowed {
+                    Button("Принимать в фоне") { prompt = .background }
+                } else {
+                    BookAlertSetup(exchange:exchange)
+                }
+                Button { exchange.refresh() } label: {
                     HStack {
-                        Label("Обновить", systemImage: "arrow.clockwise")
+                        Label("Переподключиться", systemImage: "arrow.clockwise")
                         Spacer()
                         if exchange.busy { ProgressView() }
                     }
@@ -504,7 +402,10 @@ private struct BookContactDetail: View {
                 Button { prompt = .consent } label: {
                     Label("Написать через интернет", systemImage: "lock.bubble")
                 }
-                Text("Обмен в этом чате выключен. Для синхронизации оба участника открывают свой диалог и разрешают обмен.")
+                Button { prompt = .background } label: {
+                    Label("Принимать в фоне",systemImage:"bell.badge")
+                }
+                Text("Включите чат на обоих телефонах. Сообщения ждут подтверждения в локальной очереди. Без связи доставка продолжится, когда оба снова будут в сети.")
                     .font(.footnote).foregroundColor(HunterStyle.muted)
             }
             if !exchange.note.isEmpty { Text(exchange.note).font(.footnote).foregroundColor(HunterStyle.amber) }
@@ -552,15 +453,20 @@ private struct BookContactDetail: View {
                 }
             }
             if messages.isEmpty { Text("Интернет-сообщений пока нет").foregroundColor(HunterStyle.muted) }
-            ForEach(Array(messages.reversed()), id: \.id) { message in
+            ForEach(Array(messages.reversed()), id: \.bookRowKey) { message in
                 VStack(alignment: .leading, spacing: 4) {
                     Text((message.outgoing ? "Вы" : contact.name) + " · " + bookDate(message.at))
                         .font(.caption.weight(.medium)).foregroundColor(message.outgoing ? HunterStyle.cyan : HunterStyle.lilac)
                     Text(message.text).textSelection(.enabled)
+                    if message.outgoing && contact.pending.contains(message.id) {
+                        Label("В очереди",systemImage:"clock").font(.caption2).foregroundColor(HunterStyle.amber)
+                    } else if message.outgoing && exchange.delivered.contains(message.id) {
+                        Label("Доставлено",systemImage:"checkmark.circle").font(.caption2).foregroundColor(HunterStyle.cyan)
+                    }
                 }
             }
         } header: { Text("Сообщения · сначала новые") }
-        footer: { Text("Сохранённое сообщение не подтверждает доставку или прочтение.") }
+        footer: { Text("«Доставлено» означает, что телефон собеседника сохранил сообщение. Прочтение не отслеживается.") }
     }
 
     @ViewBuilder private var manage: some View {
@@ -594,15 +500,15 @@ private struct BookContactDetail: View {
         .alert(item: $prompt) { confirmation($0) }
         .onAppear {
             visible = true
-            exchange.load(model.storage, peer)
+            exchange.show(model.storage, peer)
         }
         .onDisappear {
             visible = false
-            exchange.stop()
+            exchange.hide()
         }
         .onChange(of: phase) { value in
-            if value != .active { prompt = nil; exchange.stop() }
-            else if visible { exchange.load(model.storage, peer) }
+            if value != .active { prompt = nil }
+            else if visible { exchange.show(model.storage, peer) }
         }
         .task(id: nextExpiry) {
             if await waitForPlaceExpiry(nextExpiry), visible, phase == .active {
@@ -610,13 +516,10 @@ private struct BookContactDetail: View {
                 exchange.load(model.storage, peer)
             }
         }
-        .task(id: canPoll) {
-            guard canPoll else { return }
-            while !Task.isCancelled && canPoll {
-                exchange.exchange(storage: model.storage)
-                do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
-            }
-        }
     }
+}
+
+private extension BookEvent {
+    var bookRowKey: String { (outgoing ? "s-" : "r-") + id }
 }
 #endif

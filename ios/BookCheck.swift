@@ -1,5 +1,6 @@
 #if BOOK_CHECK
 import Foundation
+import CryptoKit
 
 /// Runs without a network during the native device build, from the ios directory.
 @main
@@ -71,7 +72,77 @@ struct BookCheck {
                                           envelope: "wh1." + altered.base64EncodedString(), now: now)
         precondition(rejected == nil)
         print("PASS BookRelay native CryptoKit, fresh nonces, UTF-8 round trip and altered tag rejection")
+        try checkWire(fields)
         try checkLive(fields)
+    }
+
+    private static func checkWire(_ f: [String: String]) throws {
+        let now = bookNow()
+        func contact(_ me: String, _ other: String) -> BookContact {
+            BookContact(peer: other, selfId: me, name: "Test", topic: "Test", at: now,
+                        secret: f["secret"]!, events: [], since: now)
+        }
+        let a = contact(f["sender"]!, f["peer"]!)
+        let b = contact(a.peer, a.selfId)
+        let event = try BookEvent.create(kind: "text", text: "Привет")
+        let message = try BookWire.publication(contact: a, event: event, now: now)
+        let socket = try BookWire.endpoint(f["topic"]!, socket: true)
+        guard socket.absoluteString == "wss://router.metapage.io/hunter-chat-v2-" + f["topic"]!,
+              message.url?.absoluteString == "https://router.metapage.io/hunter-chat-v2-" + f["topic"]!,
+              let data = message.httpBody, let wire = String(data: data, encoding: .utf8),
+              BookWire.decode(wire, contact: a, now: now) == nil,
+              let received = BookWire.decode(wire, contact: b, now: now),
+              received.id == event.id, received.text == event.text, !received.outgoing
+        else { throw BookFailure.invalid }
+        let ack = BookWire.ack(received.id)
+        let receipt = try BookWire.publication(contact: b, event: ack, now: now)
+        guard let response = receipt.httpBody, let reply = String(data: response, encoding: .utf8),
+              let confirmed = BookWire.decode(reply, contact: a, now: now),
+              confirmed.kind == "ack", confirmed.id == event.id, !confirmed.outgoing,
+              BookWire.decode(reply, contact: a, now: ack.at + 301) == nil
+        else { throw BookFailure.invalid }
+        print("PASS BookWire encrypted message, sender rejection, matching ACK and receipt expiry")
+        try checkWebPush(wire)
+    }
+
+    private static func checkWebPush(_ wire: String) throws {
+        func base64url(_ data: Data) -> String {
+            data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        }
+        let key = try AppleWebPush.makeKey()
+        let identity = try AppleWebPush.publicKey(key)
+        let browser = P256.KeyAgreement.PrivateKey()
+        let client = browser.publicKey.x963Representation
+        let auth = Data(repeating: 7, count: 16)
+        let endpoint = "https://web.push.apple.com/synthetic-offline"
+        let fields = ["endpoint": endpoint, "key": identity, "p256dh": base64url(client), "auth": base64url(auth)]
+        let subscription = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+        let invalid = subscription.replacingOccurrences(of: "web.push.apple.com", with: "example.invalid")
+        precondition(!AppleWebPush.valid(invalid, publicKey: identity))
+        let req = try AppleWebPush.request(subscription, key: key, envelope: wire)
+        guard req.url?.absoluteString == endpoint, req.httpMethod == "POST",
+              req.value(forHTTPHeaderField: "Content-Encoding") == "aes128gcm",
+              let token = req.value(forHTTPHeaderField: "Authorization"),
+              token.hasPrefix("vapid t="), token.hasSuffix(", k=" + identity),
+              let body = req.httpBody, body.count == 86 + wire.utf8.count + 17,
+              body[16..<21] == Data([0,0,16,0,65])
+        else { throw BookFailure.invalid }
+        let salt = Data(body.prefix(16))
+        let server = Data(body[21..<86])
+        let publicKey = try P256.KeyAgreement.PublicKey(x963Representation: server)
+        let shared = try browser.sharedSecretFromKeyAgreement(with: publicKey)
+        let ikm = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: auth,
+            sharedInfo: Data("WebPush: info\0".utf8) + client + server, outputByteCount: 32)
+        let cek = HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: salt,
+            info: Data("Content-Encoding: aes128gcm\0".utf8), outputByteCount: 16)
+        let iv = HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: salt,
+            info: Data("Content-Encoding: nonce\0".utf8), outputByteCount: 12)
+        let combined = iv.withUnsafeBytes { Data($0) } + Data(body.dropFirst(86))
+        let box = try AES.GCM.SealedBox(combined: combined)
+        let clear = try AES.GCM.open(box, using: cek)
+        precondition(clear == Data(wire.utf8) + Data([2]))
+        print("PASS WebPush offline VAPID request, endpoint restriction and browser decryption")
     }
 
     private static func checkLive(_ f: [String: String]) throws {
