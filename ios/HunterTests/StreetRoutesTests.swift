@@ -5,7 +5,7 @@ import Foundation
 final class StreetRoutesTests: XCTestCase {
     func testAndroidAlreadyAdvertisingGetsOneBoundedOutgoingWindow() {
         var plan = StreetAutomaticDiscovery(start: 100, stagger: 0)
-        XCTAssertEqual(plan.deadline, 103)
+        XCTAssertEqual(plan.deadline, 101.5)
         plan.connecting(at: 100.5)
         XCTAssertEqual(plan.remaining(at: 103, background: false, scannerUnavailable: false), 6)
         for t in 104...120 { plan.connecting(at: Double(t)) }
@@ -14,7 +14,7 @@ final class StreetRoutesTests: XCTestCase {
     }
 
     func testLaterPeerCannotReopenTheStartupWindow() {
-        var plan = StreetAutomaticDiscovery(start: 10, stagger: 1.5)
+        var plan = StreetAutomaticDiscovery(start: 10, stagger: 3)
         XCTAssertEqual(plan.deadline, 14.5)
         plan.connecting(at: 14.5)
         plan.connecting(at: 45)
@@ -24,10 +24,47 @@ final class StreetRoutesTests: XCTestCase {
 
     func testTwoScanningPhonesCannotWaitForeverForAnAdvertiser() {
         let earlier = StreetAutomaticDiscovery(start: 1, stagger: 0)
-        var other = StreetAutomaticDiscovery(start: 1, stagger: 1.5)
+        var other = StreetAutomaticDiscovery(start: 1, stagger: 3)
         XCTAssertEqual(earlier.remaining(at: 4, background: false, scannerUnavailable: false), 0)
         other.connecting(at: 4.5)
         XCTAssertEqual(other.remaining(at: 10, background: false, scannerUnavailable: false), 0)
+    }
+
+    func testFailedFirstAttemptReturnsToOriginalPublicationTimeOnlyOnce() {
+        var plan = StreetAutomaticDiscovery(start: 40, stagger: 0)
+        plan.connecting(at: 40.1)
+        XCTAssertEqual(plan.deadline, 49)
+        plan.openingFailed(at: 40.5)
+        plan.connecting(at: 41)
+        XCTAssertEqual(plan.remaining(at: 41, background: false, scannerUnavailable: false), 0.5)
+        XCTAssertEqual(plan.remaining(at: 41.5, background: false, scannerUnavailable: false), 0)
+    }
+
+    func testFailedAttemptPublishesImmediatelyIfFirstDeadlinePassed() {
+        var plan = StreetAutomaticDiscovery(start: 10, stagger: 3)
+        plan.connecting(at: 11)
+        plan.openingFailed(at: 15)
+        XCTAssertEqual(plan.remaining(at: 15, background: false, scannerUnavailable: false), 0)
+        plan.connecting(at: 16)
+        XCTAssertEqual(plan.remaining(at: 16, background: false, scannerUnavailable: false), 0)
+    }
+
+    func testTwoPhonesWithIdenticalPublicationTimesChooseOnePath() {
+        let left = StreetRoutes(-4), right = StreetRoutes(7)
+        let simultaneous = StreetAutomaticDiscovery(start: 0, stagger: 0.5)
+        XCTAssertEqual(simultaneous.deadline, 2)
+        XCTAssertEqual(left.preview("c1", 7, b, true, 2), .choose)
+        XCTAssertEqual(right.preview("c2", -4, a, true, 2), .wait)
+        XCTAssertEqual(left.preview("p2", 7, b, true, 2), .wait)
+        XCTAssertEqual(right.preview("p1", -4, a, true, 2), .wait)
+        XCTAssertNil(left.card("c1"))
+        XCTAssertNil(right.card("p1"))
+        XCTAssertEqual(right.choice("p1"), .confirm)
+        XCTAssertEqual(left.choice("c1"), .show)
+        XCTAssertEqual(left.card("c1"), b)
+        XCTAssertEqual(right.card("p1"), a)
+        XCTAssertNil(left.card("p2"))
+        XCTAssertNil(right.card("c2"))
     }
 
     func testBackgroundOrScannerFailureAlwaysPublishesImmediately() {

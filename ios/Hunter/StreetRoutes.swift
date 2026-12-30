@@ -5,18 +5,31 @@ import Foundation
 /// Stagger two scanning iPhones so one starts advertising first.
 struct StreetAutomaticDiscovery {
     private let limit: TimeInterval
+    private let initial: TimeInterval
+    private var canDefer = true
     private(set) var deadline: TimeInterval
 
-    init(start: TimeInterval, stagger: TimeInterval = Double.random(in: 0...1.5)) {
+    init(start: TimeInterval, stagger: TimeInterval = Double.random(in: 0...3)) {
         limit = start + 9
-        deadline = start + 3 + min(1.5, max(0, stagger))
+        // Two iPhones often start on the same tick. Spread their first
+        // advertisements while retaining a head start for an existing peer.
+        initial = start + 1.5 + min(3, max(0, stagger))
+        deadline = initial
     }
 
     /// Only a real connection attempt earns a grace period. Repeated
     /// advertisements or new candidates cannot push the hard limit out.
     mutating func connecting(at time: TimeInterval) {
-        guard time < deadline else { return }
+        guard canDefer, time < deadline else { return }
         deadline = limit
+    }
+
+    /// Once the last outgoing candidate has gone away there is no exchange
+    /// left to protect. A fresh attempt must not silence us a second time.
+    mutating func openingFailed(at time: TimeInterval) {
+        guard deadline == limit, time < limit else { return }
+        canDefer = false
+        deadline = initial
     }
 
     func remaining(at time: TimeInterval, background: Bool, scannerUnavailable: Bool) -> TimeInterval {

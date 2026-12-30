@@ -173,6 +173,14 @@ final class StreetRadio {
             self.report()
         }
         central.onReady = { [weak self] in self?.ready("c") }
+        central.onIdleAfterDisconnect = { [weak self] in
+            guard let self, self.running, self.locked == nil, self.resumeAsPeripheral == nil,
+                  self.pendingPublication != nil, !self.publicationStarted else { return }
+            self.automatic?.openingFailed(at: ProcessInfo.processInfo.systemUptime)
+            self.pendingPublication?.cancel()
+            self.pendingPublication = nil
+            self.schedulePublication()
+        }
         peripheral.onReady = { [weak self] in self?.ready("p") }
         central.onFailure = { [weak self] in self?.failure("c", $0) }
         peripheral.onFailure = { [weak self] in self?.failure("p", $0) }

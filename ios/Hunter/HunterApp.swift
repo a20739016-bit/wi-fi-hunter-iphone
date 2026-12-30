@@ -284,7 +284,7 @@ struct ContentView: View {
                 .font(.subheadline.weight(.semibold))
                 .tint(lagoon)
             Text(model.bluetoothOnly
-                ? "Запустите поиск на обоих телефонах в любом порядке. Приложение само выбирает канал Bluetooth без Wi-Fi и интернета. Публичные карточки передаются до согласия. Для подключения сверьте код, для чата примите приглашение."
+                ? "Два iPhone, два Android или iPhone и Android. Запустите поиск на обоих телефонах в любом порядке. Канал Bluetooth выбирается автоматически. Wi-Fi и интернет не нужны. Публичные карточки видны до согласия. Для подключения сверьте код, для чата примите приглашение."
                 : "Nearby · Для этого режима выключите «Только Bluetooth» на обоих телефонах и подключитесь к общей сети Wi-Fi.")
                 .font(.footnote).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

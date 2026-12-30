@@ -10,6 +10,7 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
     private var scanRequested = false
     private var health = StreetScanHealth(start: 0)
     var onReady: () -> Void = {}
+    var onIdleAfterDisconnect: () -> Void = {}
     var onFailure: (String) -> Void = { _ in }
     var onOpen: (String) -> Void = { _ in }
     var onClose: (String) -> Void = { _ in }
@@ -252,6 +253,11 @@ final class StreetCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         candidate.failures = min(5, candidate.failures + 1)
         if links.isEmpty && !locked { health.lostLastLink(at: time) }
         if notify && link.phase == .open { onClose(link.id) }
+        // A genuine failure or retry, never explicit stop/drop/keepOnly.
+        // onClose may already have retired the entire public search.
+        if links.isEmpty, manager != nil, !locked, recoveryService == nil {
+            onIdleAfterDisconnect()
+        }
         // Ask Core Bluetooth to apply the remaining delay. A Swift timer
         // might not fire at all until unlock, and a second signal is optional.
         if background, retryOpening, !awaitingDisconnect, let manager { connect(candidate, manager, time: time) }

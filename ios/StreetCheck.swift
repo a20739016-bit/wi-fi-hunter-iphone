@@ -7,7 +7,7 @@ enum StreetCheck {
     static func main() throws {
         // Check the production startup deadlines before running the native
         // link transcript. Timings are synthetic and do not require a radio.
-        for stagger in [0.0, 0.75, 1.5] {
+        for stagger in [0.0, 1.5, 3.0] {
             for otherStart in [-60.0, 0, 2.5, 5, 60] {
                 var plan = StreetAutomaticDiscovery(start: 0, stagger: stagger)
                 let first = max(0, otherStart) + 0.5
@@ -18,9 +18,26 @@ enum StreetCheck {
                 precondition(plan.remaining(at: 0, background: true, scannerUnavailable: false) == 0)
                 precondition(plan.remaining(at: 0, background: false, scannerUnavailable: true) == 0)
                 precondition(plan.remaining(at: 9, background: false, scannerUnavailable: false) == 0)
+                plan.openingFailed(at: first + 0.5)
+                plan.connecting(at: first + 0.75)
+                precondition(plan.deadline == fallback)
             }
         }
         print("PASS automatic BLE startup - 15 simulated schedules, bounded fallback, background and scanner failure")
+        for l in [0.0, 1.5, 3.0] {
+            for r in [0.0, 1.5, 3.0] {
+                var left = StreetAutomaticDiscovery(start: 0, stagger: l)
+                var right = StreetAutomaticDiscovery(start: 0, stagger: r)
+                let first = min(left.deadline, right.deadline)
+                left.connecting(at: first + 0.25)
+                right.connecting(at: first + 0.25)
+                precondition(min(left.deadline, right.deadline) == first)
+                left.openingFailed(at: 5)
+                right.openingFailed(at: 5)
+                precondition(max(left.deadline, right.deadline) <= 4.5)
+            }
+        }
+        print("PASS iPhone pair - 9 simultaneous schedules, advertising recovered after a failed opening")
         let lines = try String(contentsOfFile: "StreetFixture.txt", encoding: .utf8).split(separator: "\n")
         var fields: [String: String] = [:]
         for line in lines where line.first != "#" {
