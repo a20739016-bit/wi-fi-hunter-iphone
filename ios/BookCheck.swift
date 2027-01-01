@@ -21,10 +21,10 @@ struct BookCheck {
         precondition(query["watch"] as? Bool == true && query["backgroundConsent"] as? Bool == true)
         guard let ticket = live.ticket else { throw BookFailure.invalid }
         let bytes = try JSONEncoder().encode(ticket)
-        let saved = try JSONDecoder().decode(RadiusTicket.self, from:bytes)
-        let restored = RadiusExchange(resuming:saved)
+        let savedTicket = try JSONDecoder().decode(RadiusTicket.self, from:bytes)
+        let restored = RadiusExchange(resuming:savedTicket)
         precondition(restored.request().count == 1 && restored.request()["op"] as? String == "resume")
-        precondition(saved.card == first && saved.token == ticket.token && !saved.ending)
+        precondition(savedTicket.card == first && savedTicket.token == ticket.token && !savedTicket.ending)
         let watched: [String:Any] = ["id":ids[1],"meters":10000,"watch":true,"card":second.base64EncodedString()]
         try restored.receive(["id":ids[0],"watch":true,"linked":true,"cards":[watched]])
         guard let hit = restored.cards.first else { throw BookFailure.invalid }
