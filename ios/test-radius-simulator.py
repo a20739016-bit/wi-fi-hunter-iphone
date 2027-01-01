@@ -25,7 +25,7 @@ def test(work, out, hold):
     assert work.parent == Path(os.environ["RUNNER_TEMP"]).resolve()
     assert work.name.startswith("hunter.") and work.is_dir()
     assert out == (ROOT.parent / "out").resolve()
-    assert hold in (5, 990) and (out / "Hunter.ipa").is_file()
+    assert hold in (5, 990) and (hold == 990 or (out / "Hunter.ipa").is_file())
     tmp = work / "qa"
     tmp.mkdir()
     for folder in ("Hunter", "HunterTests"):
@@ -100,7 +100,7 @@ def test(work, out, hold):
                 "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=" + udid + ",arch=" + arch,
                 "-derivedDataPath", str(dd), "-jobs", "3", "-skipPackageUpdates", "-clonedSourcePackagesDirPath", str(work / "dd/SourcePackages"),
                 "CODE_SIGN_IDENTITY=-", "ONLY_ACTIVE_ARCH=YES", "COMPILER_INDEX_STORE_ENABLE=NO",
-                "DEBUG_INFORMATION_FORMAT=dwarf", "build"], check=True, timeout=1350)
+                "DEBUG_INFORMATION_FORMAT=dwarf", "build"], check=True, timeout=1750)
         print("Booting iPhone 15 iOS", runtime["version"], flush=True)
         sim("boot", timeout=120)
         sim("bootstatus", timeout=200)
@@ -117,6 +117,14 @@ def test(work, out, hold):
         started = time.monotonic()
         sim("privacy", "revoke", "location", APP)
         sim("location", "clear")
+        if hold == 990:
+            # Use the idle interval to package the unmodified app for the device.
+            # The physical build has a separate source tree, derived data and tests.
+            print("App is terminated. Running the device build during the idle check.", flush=True)
+            sp.run(["bash", str(ROOT / "build-sideloadly.sh"), "--phone-only"],
+                   cwd=ROOT, timeout=1980, check=True)
+            assert (out / "Hunter.ipa").is_file() and (out / "street-check.txt").is_file()
+            print("Simulator app terminated for", int(time.monotonic() - started), "s", flush=True)
         while time.monotonic() - started < hold:
             time.sleep(min(60, max(0, hold - (time.monotonic() - started))))
             print("Simulator app terminated for", int(time.monotonic() - started), "s", flush=True)

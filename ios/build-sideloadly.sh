@@ -4,6 +4,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 root="$PWD"
 work="$(mktemp -d "$RUNNER_TEMP/hunter.XXXXXXXX")"
+# In the long check, start iOS Simulator first. While its app is terminated,
+# the test invokes this script once with --phone-only on the original project.
+if [[ "${GITHUB_REPOSITORY:-}" == "a20739016-bit/wi-fi-hunter-iphone" && "$#" == 0 ]]; then
+  subject="$(git -C "$root" log -1 --pretty=%s)"
+  if [[ "$subject" == *"[radius-long]"* ]]; then
+    mkdir -p "$root/../out"
+    exec python3 -u "$root/test-radius-simulator.py" "$work" "$root/../out" 990
+  fi
+fi
 xcodebuild -version
 # Exercise the exact iOS transport logic with native macOS CryptoKit. No simulator.
 xcrun swiftc -D STREET_CHECK Hunter/StreetFrames.swift Hunter/StreetLink.swift Hunter/StreetRoutes.swift StreetCheck.swift -o "$work/street-check"
@@ -51,11 +60,10 @@ cat SHA256SUMS.txt
 
 # The simulator and the device app have separate source/derived directories.
 # Only the disposable simulator copy includes the synthetic test controller.
-if [[ "${GITHUB_REPOSITORY:-}" == "a20739016-bit/wi-fi-hunter-iphone" ]]; then
+if [[ "${GITHUB_REPOSITORY:-}" == "a20739016-bit/wi-fi-hunter-iphone" && "$#" == 0 ]]; then
   subject="$(git -C "$root" log -1 --pretty=%s)"
-  if [[ "$subject" == *"[radius-qa]"* || "$subject" == *"[radius-long]"* ]]; then
+  if [[ "$subject" == *"[radius-qa]"* ]]; then
     hold=5
-    if [[ "$subject" == *"[radius-long]"* ]]; then hold=990; fi
     python3 -u "$root/test-radius-simulator.py" "$work" "$dest" "$hold"
   fi
 fi
