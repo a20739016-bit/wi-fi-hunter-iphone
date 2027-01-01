@@ -103,12 +103,16 @@ final class RadiusSimulator {
                     !model.bellReady && !model.watchAlerts && saved.radius == 10000 && !saved.ending)
         let nowLive = Int64(Date().timeIntervalSince1970 / 60)
         guard let item = PublicPreview.decode(saved.card,now:nowLive) else { throw Problem.invalid }
+        // A synthetic obsolete registration tests recovery on restart. It has no push endpoint.
+        try RadiusStorage.put(Data(RadiusTicket.random().utf8), name:"bell")
         // Keep only the public nonce in the simulator for comparison on the next launch.
         try Data(String(item.nonce).utf8).write(to:folder.appendingPathComponent("qa-card"),options:.atomic)
     }
 
     private func resume() async throws {
         try await awaitStep("cold-resume") { self.model.running && self.model.watchReady && self.model.ready }
+        try await awaitStep("revoked-alert") { !self.model.bellReady && RadiusStorage.bell == nil }
+        try require(!model.watchAlerts && model.watchReady)
         let access = CLLocationManager().authorizationStatus
         try require(access != .authorizedAlways && access != .authorizedWhenInUse)
         guard let saved = RadiusTicket.read(), let card = model.confirmedCard else { throw Problem.invalid }
@@ -161,11 +165,15 @@ final class RadiusSimulator {
         try require(model.connected && !model.watchReady && RadiusTicket.read() == nil)
         model.send("Привет с iPhone")
         try await awaitStep("delivery-a") {
-            self.session?.lines.first?.text == "Привет с iPhone" && self.model.session?.lines.first?.status == "Доставлено"
+            self.session?.lines.first?.text == "Собеседник: Привет с iPhone" &&
+                self.session?.lines.first?.status == "Получено" &&
+                self.model.session?.lines.first?.status == "Доставлено"
         }
         try require(session?.send("Получено") == true)
         try await awaitStep("delivery-b") {
-            self.model.session?.lines.last?.text == "Получено" && self.session?.lines.last?.status == "Доставлено"
+            self.model.session?.lines.last?.text == "Собеседник: Получено" &&
+                self.model.session?.lines.last?.status == "Получено" &&
+                self.session?.lines.last?.status == "Доставлено"
         }
         try require(session?.lines.count == 2 && model.session?.lines.count == 2)
         signal("CHAT")

@@ -120,6 +120,7 @@ def test(work, out, hold):
         exercise("resume", 290)
         published = False
         passed("cold restored same request without location permission after " + str(duration) + " s")
+        passed("revoked alert link dropped without stopping search")
         passed("live HTTPS match 9.79 km, one consent blocked, mutual chat, both messages delivered once")
         with (out / "street-check.txt").open("a") as summary:
             summary.write("\n" + "\n".join(proof) + "\n")

@@ -367,6 +367,9 @@ final class RadiusExchange {
     }
     func stop(parking: Bool = false) {
         if stopped { return }
+        // Parking only rescinds a choice. Avoid an unnecessary late cancellation
+        // racing a new choice on return when there was no outstanding action.
+        let needsPark = chosen != nil || action != nil
         stopped = true
         route?.cancel(); route = nil
         next?.cancel(); next = nil; task?.cancel(); task = nil
@@ -374,7 +377,7 @@ final class RadiusExchange {
         action = nil; join = nil; chosen = nil; cards = []; outgoing = []; packet = nil
         // The owner persists a pending leave for durable cards until the server confirms.
         if started && ticket == nil { Self.command(token, ["op":"leave"]) }
-        if started && ticket != nil && parking { Self.command(token, ["op":"park"]) }
+        if started && ticket != nil && parking && needsPark { Self.command(token, ["op":"park"]) }
     }
 }
 #endif
