@@ -61,6 +61,9 @@ final class NearbyModel: NSObject, ObservableObject {
     var watching: Bool { byRadius && radiusBackground }
     @Published private(set) var watchReady = false
     @Published private(set) var leavingWatch = false
+    @Published private(set) var watchAlerts = false
+    private var alertLink = RadiusAlertLink()
+    var waitingForNetwork: Bool { byRadius && running && !onlineNetwork }
     @Published var bellReady = RadiusStorage.bell != nil
     @Published var bellMessage = ""
     @Published var bellBusy = false
@@ -131,6 +134,33 @@ final class NearbyModel: NSObject, ObservableObject {
     func retryRadiusStop() {
         if let saved = RadiusTicket.read(), leavingWatch || saved.ending { leaveWatch(saved) }
     }
+    private func resetAlerts() {
+        alertLink = RadiusAlertLink()
+        if watchAlerts { watchAlerts = false }
+    }
+    private func refreshAlerts(confirmed: Bool) {
+        guard watchReady, !connected, !leavingWatch, !bellBusy,
+              let net = onlineSearch, let active = net.ticket, !net.paired else { return }
+        let key = bellReady && !confirmed ? RadiusStorage.bell : nil
+        let request = alertLink.observe(confirmed, enrolled: bellReady && (confirmed || key != nil),
+                                        now: ProcessInfo.processInfo.systemUptime)
+        if watchAlerts != alertLink.linked { watchAlerts = alertLink.linked }
+        guard let request, let key else { return }
+        RadiusExchange.command(active.token, ["op":"alerts","bell":key]) { [weak self, weak net] status, reply in
+            guard let self, let net, self.onlineSearch === net, !net.paired, self.watchReady,
+                  !self.leavingWatch, self.bellReady, RadiusStorage.bell == key else { return }
+            switch self.alertLink.complete(request, status:status, confirmed:reply["linked"] as? Bool == true,
+                                           now:ProcessInfo.processInfo.systemUptime) {
+            case .success: self.watchAlerts = true
+            case .expired:
+                RadiusStorage.delete("bell")
+                self.bellReady = false
+                self.resetAlerts()
+                self.bellMessage = "Подписка отключена. Получите новый код в «Совпадениях»."
+            case .retry, .stale: break
+            }
+        }
+    }
     func configureBell(_ action: String, code: String = "") {
         guard !bellBusy, ["bind","test","unlink"].contains(action) else { return }
         let value = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -142,7 +172,8 @@ final class NearbyModel: NSObject, ObservableObject {
                 bellMessage = "Вставьте код из 32 знаков с экрана «Совпадения»."; return
             }
             body["code"] = value; body["consent"] = true
-        } else if existing == nil { bellReady = false; return }
+        } else if existing == nil { bellReady = false; resetAlerts(); return }
+        if action != "test" { resetAlerts() }
         bellBusy = true; bellMessage = "Соединяемся…"
         RadiusExchange.command(key, body, bell:true) { [weak self] status, reply in
             guard let self else { return }
@@ -152,7 +183,7 @@ final class NearbyModel: NSObject, ObservableObject {
             }
             if status == 429 { self.bellMessage = "Повторите пробу через 30 секунд."; return }
             if (action == "test" && status == 410) || (action == "unlink" && status == 200 && reply["linked"] as? Bool == false) {
-                RadiusStorage.delete("bell"); self.bellReady = false
+                RadiusStorage.delete("bell"); self.bellReady = false; self.resetAlerts()
                 self.bellMessage = "Уведомления отключены. Это не останавливает сам поиск."; return
             }
             guard status == 200 else {
@@ -167,14 +198,8 @@ final class NearbyModel: NSObject, ObservableObject {
                 self.bellMessage = "Не удалось сохранить подключение."; return
             }
             self.bellReady = true; self.bellMessage = "Подключено. Отправьте пробное уведомление."
-            if let active = self.onlineSearch?.ticket, !self.connected {
-                RadiusExchange.command(active.token, ["op":"alerts","bell":key]) { [weak self] result, data in
-                    guard let self, self.onlineSearch?.ticket?.token == active.token else { return }
-                    if result != 200 || data["linked"] as? Bool != true {
-                        self.bellMessage = "Уведомления подключены для новых поисков. Перезапустите текущий запрос, чтобы включить их и для него."
-                    }
-                }
-            }
+            self.resetAlerts()
+            self.refreshAlerts(confirmed:false)
         }
     }
     private var locator: RadiusLocation?
@@ -215,7 +240,7 @@ final class NearbyModel: NSObject, ObservableObject {
         net.onWatch = { [weak self, weak net] linked in
             guard let self, let net, self.onlineSearch === net else { return }
             if !self.watchReady { self.watchReady = true }
-            if self.bellReady != linked { self.bellReady = linked }
+            self.refreshAlerts(confirmed:linked)
         }
         net.onNetwork = { [weak self, weak net] ok in
             guard let self, let net, self.onlineSearch === net else { return }
@@ -237,7 +262,7 @@ final class NearbyModel: NSObject, ObservableObject {
                   preview.nonce == approval.preview.nonce, PublicPreview.sameCard(preview.card, approval.preview.card),
                   self.canCompare(match.id) else { return false }
             net.ticket?.remove()
-            self.watchReady = false
+            self.watchReady = false; self.resetAlerts()
             self.peer = match.id; self.results.connecting(match.id)
             for person in self.results.people where person.id != match.id { self.results.lost(person.id) }
             self.status = "Оба согласны. Открываем защищённый канал…"
@@ -373,6 +398,7 @@ final class NearbyModel: NSObject, ObservableObject {
     @Published private(set) var checkingPair = false
     private var searchMode = "не запускался"
     var waitingHint: String {
+        if waitingForNetwork { return "Нет связи с сервером. Повторяем подключение автоматически." }
         if watching { return watchReady ? "Сервер ищет от места запуска даже при блокировке. Для ответа откройте приложение." : "Дождитесь подтверждения сервера перед блокировкой." }
         if byRadius { return "На обоих телефонах включите поиск через интернет и оставьте приложение открытым. Учитывается меньший радиус." }
         if checkingPair && street != nil {
@@ -566,6 +592,8 @@ final class NearbyModel: NSObject, ObservableObject {
         return radarInfo(resultLocal, person, Int64(Date().timeIntervalSince1970 / 60), db, proximity.signal.trend(person.preview?.nonce,t))
     }
     var phaseLabel: String {
+        if leavingWatch && !running { return "Завершаем" }
+        if waitingForNetwork { return "Ждём сеть" }
         if connected && session?.recovering == true { return "Возвращаем связь" }
         if connected { return session?.chatId != nil ? "Чат открыт" : "На связи" }
         if peer != nil { return "Подключение" }
@@ -958,7 +986,7 @@ final class NearbyModel: NSObject, ObservableObject {
         let active = onlineSearch?.ticket
         let paired = onlineSearch?.paired == true
         onlineSearch?.stop(parking:parking); onlineSearch = nil
-        watchReady = false
+        watchReady = false; resetAlerts()
         if let active, !parking {
             if paired { RadiusExchange.command(active.token, ["op":"leave"]) }
             else { leaveWatch(active) }

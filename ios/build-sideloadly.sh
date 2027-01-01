@@ -48,3 +48,14 @@ python3 "$root/../tools/verify-sideloadly.py" Hunter.ipa
 shasum -a 256 Hunter.ipa > SHA256SUMS.txt
 printf '%s\n' "$GITHUB_SHA" > commit.txt
 cat SHA256SUMS.txt
+
+# The simulator and the device app have separate source/derived directories.
+# Only the disposable simulator copy includes the synthetic test controller.
+if [[ "${GITHUB_REPOSITORY:-}" == "a20739016-bit/wi-fi-hunter-iphone" ]]; then
+  subject="$(git -C "$root" log -1 --pretty=%s)"
+  if [[ "$subject" == *"[radius-qa]"* || "$subject" == *"[radius-long]"* ]]; then
+    hold=5
+    if [[ "$subject" == *"[radius-long]"* ]]; then hold=990; fi
+    python3 -u "$root/test-radius-simulator.py" "$work" "$dest" "$hold"
+  fi
+fi

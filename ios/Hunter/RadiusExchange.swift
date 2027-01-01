@@ -1,6 +1,35 @@
 #if canImport(CryptoKit)
 import Foundation
 import CryptoKit
+import Network
+
+// A device registration and a watch-to-registration link are independent.
+// A response belonging to a previous watch or a replaced code cannot
+// disable the new registration. Polling retries only transient failures.
+struct RadiusAlertLink {
+    private var pending: UUID?
+    private var retryAt: TimeInterval = 0
+    private(set) var linked = false
+
+    mutating func observe(_ confirmed: Bool, enrolled: Bool, now: TimeInterval) -> UUID? {
+        linked = confirmed && enrolled
+        guard enrolled && !confirmed else { pending = nil; retryAt = 0; return nil }
+        guard pending == nil, now >= retryAt else { return nil }
+        let id = UUID()
+        pending = id
+        return id
+    }
+
+    enum Result { case stale, retry, expired, success }
+    mutating func complete(_ id: UUID, status: Int, confirmed: Bool, now: TimeInterval) -> Result {
+        guard pending == id else { return .stale }
+        pending = nil
+        if status == 409 { return .expired }
+        if status == 200 && confirmed { linked = true; retryAt = now + 8; return .success }
+        retryAt = now + (status == 429 ? 60 : 12)
+        return .retry
+    }
+}
 
 struct RadiusCard {
     let id: String
@@ -118,6 +147,7 @@ final class RadiusExchange {
     private var stopped = false
     private var started = false
     private var errors = 0
+    private var route: NWPathMonitor?
     private var task: URLSessionDataTask?
     private var next: DispatchWorkItem?
     private(set) var channel: StreetLink?
@@ -322,11 +352,23 @@ final class RadiusExchange {
     }
     func start() {
         guard !stopped, !started else { return }
-        started = true; send()
+        started = true
+        if ticket != nil {
+            let monitor = NWPathMonitor()
+            route = monitor
+            monitor.pathUpdateHandler = { [weak self] path in
+                guard let self, !self.stopped, !self.paired, self.errors > 0,
+                      path.status == .satisfied else { return }
+                self.schedule(0)
+            }
+            monitor.start(queue: .main)
+        }
+        send()
     }
     func stop(parking: Bool = false) {
         if stopped { return }
         stopped = true
+        route?.cancel(); route = nil
         next?.cancel(); next = nil; task?.cancel(); task = nil
         channel?.dispose(); channel = nil
         action = nil; join = nil; chosen = nil; cards = []; outgoing = []; packet = nil

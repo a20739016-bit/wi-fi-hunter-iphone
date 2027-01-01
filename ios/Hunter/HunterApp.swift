@@ -173,7 +173,9 @@ struct ContentView: View {
             } else {
                 Circle().fill(model.connected || onAir ? mint : .white.opacity(0.6)).frame(width: 6, height: 6)
             }
-            if model.watching && model.watchReady && onAir {
+            if model.waitingForNetwork {
+                Text("Ждём сеть")
+            } else if model.watching && model.watchReady && onAir {
                 Text("В фоне").accessibilityLabel("Фоновый поиск активен")
             } else if let time = model.searchCountdown {
                 Text("Поиск · \(time)").monospacedDigit()
@@ -189,6 +191,7 @@ struct ContentView: View {
     }
 
     private func scanNote(_ data: DashboardSnapshot) -> String {
+        if model.waitingForNetwork { return "Восстанавливаем связь с сервером…" }
         if model.refreshing { return "Обновляем поиск рядом…" }
         if !model.ready { return "Запускаем поиск рядом…" }
         if model.byRadius {
@@ -514,6 +517,10 @@ struct ContentView: View {
                 if model.watchReady {
                     Text("До «Стоп», взаимного выбора или конца указанного времени. При блокировке отправленная заявка на чат снимается.")
                         .font(.footnote).foregroundColor(HunterStyle.muted)
+                    if !model.watchAlerts {
+                        Text(model.bellReady ? "Подключаем уведомления к этому запросу. Пока нет подтверждения." : "Без уведомлений новые совпадения будут видны при возврате в приложение.")
+                            .font(.footnote).foregroundColor(.orange)
+                    }
                     alertSetupButton
                 }
             }
@@ -884,6 +891,10 @@ private struct RadiusBellPanel: View {
                         .foregroundColor(.secondary)
                     if model.bellReady {
                         Label("Уведомления подключены", systemImage:"checkmark.circle.fill").foregroundColor(.mint)
+                        if model.watchReady {
+                            Text(model.watchAlerts ? "Этот запрос получает уведомления." : "Ждём подтверждения для текущего запроса.")
+                                .foregroundColor(model.watchAlerts ? .secondary : .orange)
+                        }
                         Button("Проверить уведомления") { model.configureBell("test") }
                             .buttonStyle(.borderedProminent).tint(.teal).disabled(model.bellBusy)
                         Button("Отключить уведомления", role:.destructive) { model.configureBell("unlink") }

@@ -38,6 +38,22 @@ struct BookCheck {
         restored.stop(parking:true)
         precondition(restored.selected == nil && restored.cards.isEmpty)
         print("PASS Radius watch opt-in, 24h card display, fixed point resume, consent reset")
+        var binding = RadiusAlertLink()
+        precondition(binding.observe(false, enrolled:false, now:10) == nil)
+        guard let one = binding.observe(false, enrolled:true, now:11) else { throw BookFailure.invalid }
+        precondition(binding.observe(false, enrolled:true, now:12) == nil)
+        precondition(binding.complete(one, status:0, confirmed:false, now:13) == .retry)
+        precondition(binding.observe(false, enrolled:true, now:24) == nil)
+        guard let two = binding.observe(false, enrolled:true, now:25) else { throw BookFailure.invalid }
+        precondition(binding.complete(two, status:200, confirmed:true, now:25) == .success && binding.linked)
+        precondition(binding.observe(true, enrolled:true, now:28) == nil && binding.linked)
+        guard let old = binding.observe(false, enrolled:true, now:32) else { throw BookFailure.invalid }
+        binding = RadiusAlertLink()
+        guard let fresh = binding.observe(false, enrolled:true, now:33) else { throw BookFailure.invalid }
+        precondition(binding.complete(old, status:409, confirmed:false, now:34) == .stale)
+        precondition(binding.complete(fresh, status:409, confirmed:false, now:35) == .expired)
+        precondition(binding.observe(true, enrolled:false, now:36) == nil && !binding.linked)
+        print("PASS Radius alert link after foreground, offline retry, no duplication, revoked and stale callbacks")
         let devices = ads.map { RadiusExchange(publication:$0, latE4:0, lonE4:0, radius:10000) }
         var chats = [Session?](repeating:nil, count:2)
         var channels = [StreetLink?](repeating:nil, count:2)
