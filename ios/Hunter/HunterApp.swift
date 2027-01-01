@@ -9,8 +9,12 @@ struct HunterApp: App {
         WindowGroup {
             ContentView(model: model)
                 .preferredColorScheme(.dark)
-                .onAppear { DeveloperProfile.shared.opened() }
-                .onOpenURL { url in BookWake.open(url, storage:model.storage) }
+                .onAppear { DeveloperProfile.shared.opened(); model.resumeRadius() }
+                .onOpenURL { url in
+                    if url.scheme?.lowercased() != "wifihunter" || url.host?.lowercased() != "radar" {
+                        BookWake.open(url, storage:model.storage)
+                    }
+                }
                 .onChange(of: phase) { value in
                     if value == .active { DeveloperProfile.shared.opened() }
                     model.discoverySceneActive(value == .active, background: value == .background)
@@ -169,7 +173,9 @@ struct ContentView: View {
             } else {
                 Circle().fill(model.connected || onAir ? mint : .white.opacity(0.6)).frame(width: 6, height: 6)
             }
-            if let time = model.searchCountdown {
+            if model.watching && model.watchReady && onAir {
+                Text("В фоне").accessibilityLabel("Фоновый поиск активен")
+            } else if let time = model.searchCountdown {
                 Text("Поиск · \(time)").monospacedDigit()
                     .accessibilityLabel("Поиск активен, осталось \(time)")
             } else {
@@ -185,6 +191,10 @@ struct ContentView: View {
     private func scanNote(_ data: DashboardSnapshot) -> String {
         if model.refreshing { return "Обновляем поиск рядом…" }
         if !model.ready { return "Запускаем поиск рядом…" }
+        if model.byRadius {
+            if !data.matches.isEmpty { return "Расстояния от места запуска · угол условный" }
+            return model.watching && model.watchReady ? "Сервер ищет, можно заблокировать экран" : "Ищем в пределах выбранного радиуса"
+        }
         if !data.matches.isEmpty {
             let measured = data.matches.prefix(4).contains { data.infos[$0.id]?.meters != nil }
             return measured ? "К центру — ближе · угол неизвестен" : "Ждём сигнал Bluetooth · позиции условны"
@@ -286,6 +296,14 @@ struct ContentView: View {
             }
         }
     }
+    private var alertSetupButton: some View {
+        Button { model.showBellSetup = true } label: {
+            Label(model.bellReady ? "Уведомления · проверить" : "Подключить уведомления",
+                  systemImage:model.bellReady ? "bell.badge.fill" : "bell")
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth:.infinity, minHeight:44)
+        }.buttonStyle(.bordered).tint(accent)
+    }
     private var radiusChoice: some View {
         VStack(alignment: .leading, spacing: 9) {
             Toggle(isOn: $model.internet) {
@@ -298,8 +316,19 @@ struct ContentView: View {
                         Text(RadiusExchange.label(meters)).tag(meters)
                     }
                 }.pickerStyle(.segmented)
-                Text("Оба включают интернет-поиск. Действует меньший радиус. Геопозиция запрашивается один раз. Встречи можно отключить в «Контактах».")
+                Text("Оба включают интернет-поиск. Действует меньший радиус. Геопозиция запрашивается один раз.")
                     .font(.footnote).foregroundColor(HunterStyle.muted)
+                Toggle("Искать при блокировке", isOn:$model.radiusBackground)
+                    .font(.subheadline.bold()).tint(lagoon)
+                if model.radiusBackground {
+                    Text("Без лимита 15 минут. Поиск идёт от места запуска до «Стоп», взаимного выбора или конца указанного времени.")
+                        .font(.footnote).foregroundColor(HunterStyle.muted)
+                    alertSetupButton
+                    if !model.bellReady {
+                        Text("Без подключения совпадения будут видны при возврате в приложение.")
+                            .font(.footnote).foregroundColor(.orange)
+                    }
+                }
             } else if model.bluetoothOnly {
                 Toggle("Узнавать знакомых по Bluetooth", isOn: $model.recognizeContacts)
                     .font(.subheadline).tint(lagoon)
@@ -383,6 +412,11 @@ struct ContentView: View {
                 TextField("Напишите запрос или выберите тему", text:$model.topic,axis:.vertical)
                     .lineLimit(1...4).font(.subheadline)
             }.padding(14).background(ocean.opacity(0.7),in:RoundedRectangle(cornerRadius:14))
+            if model.leavingWatch {
+                Label("Ждём удаления запроса на сервере. Пока нет связи, запрос может быть виден.",systemImage:"clock")
+                    .font(.footnote).foregroundColor(.orange)
+                Button("Повторить остановку") { model.retryRadiusStop() }
+            }
             radiusChoice
             BookProfileSettings(model: model)
             if let card = model.confirmedCard {
@@ -473,6 +507,15 @@ struct ContentView: View {
                         .frame(minWidth: 56, minHeight: 44)
                         .background(Color.red.opacity(0.09), in: RoundedRectangle(cornerRadius: 13))
                 }.tint(.red).accessibilityLabel("Остановить поиск или закрыть связь")
+            }
+            if model.watching && !model.connected {
+                Label(model.watchReady ? "Ищем от места запуска · до " + model.radiusText : "Дождитесь подключения к серверу",systemImage:"moon.stars")
+                    .font(.subheadline.weight(.medium)).foregroundColor(accent)
+                if model.watchReady {
+                    Text("До «Стоп», взаимного выбора или конца указанного времени. При блокировке отправленная заявка на чат снимается.")
+                        .font(.footnote).foregroundColor(HunterStyle.muted)
+                    alertSetupButton
+                }
             }
             if expandedRequest {
                 Text(card.topic).font(.footnote).foregroundColor(.secondary)
@@ -778,7 +821,7 @@ struct ContentView: View {
                         tools
                         Panel {
                             Text("О радаре").font(.headline)
-                            Text("В центре радара — вы. Нажмите на аватар, чтобы открыть карточку. На радаре видны до четырёх совпадений, остальные во вкладке «Люди». Чем ближе метка к центру, тем меньше оценка расстояния по Bluetooth. Сторона экрана выбрана условно. Процент показывает сходство запросов. Поиск длится до 15 минут с момента запуска. Фоновый поиск доступен в режиме «Только Bluetooth». Не выгружайте приложение из переключателя задач.").font(.subheadline).foregroundColor(.secondary)
+                            Text("В центре радара — вы. Нажмите на аватар, чтобы открыть карточку. На радаре видны до четырёх совпадений, остальные во вкладке «Люди». Чем ближе метка к центру, тем меньше оценка расстояния по Bluetooth. Сторона экрана выбрана условно. Процент показывает сходство запросов. Bluetooth и обычный поиск действуют до 15 минут. В интернет-поиске можно включить «Искать при блокировке». Сервер ищет от исходной точки до «Стоп», взаимного выбора или конца указанного времени. Остановите его перед удалением приложения.").font(.subheadline).foregroundColor(.secondary)
                             Text("Когда оба участника включат радар без GPS, телефоны на 2 минуты начнут обмениваться расстоянием и смещениями от начала замера. Оставьте вкладку «Радар» открытой. Радар автоматически сравнит движение обоих участников.").font(.subheadline).foregroundColor(.secondary)
                             Text("Режим «360° с геопозицией» доступен через Nearby при выключенном переключателе «Только Bluetooth». Оба участника разрешают передачу точной геопозиции друг другу до 2 минут. При недостаточной точности стрелка скрывается.").font(.subheadline).foregroundColor(.secondary)
                             Text("Жёлтый сектор показывает примерное направление по движению или последнюю оценку. Знак вопроса на аватаре означает, что направление неизвестно. Следите за дорогой.").font(.subheadline).foregroundColor(.secondary)
@@ -802,6 +845,13 @@ struct ContentView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(HunterBackdrop())
         .tint(accent)
+        .onOpenURL { url in
+            guard url.scheme?.lowercased() == "wifihunter", url.host?.lowercased() == "radar" else { return }
+            tab = 0
+            model.showBellSetup = false
+            model.resumeRadius()
+        }
+        .sheet(isPresented:$model.showBellSetup) { RadiusBellPanel(model:model) }
         .sheet(isPresented: $model.showingReview, onDismiss: showCodeAfterSheet) { if let draft = model.draft { RequestReviewView(model: model, draft: draft) } }
         .sheet(isPresented: $showingBook, onDismiss: showCodeAfterSheet) { ContactBookView(model: model) }
         .sheet(isPresented: $showingHistory, onDismiss: showCodeAfterSheet) { HistoryView(storage: model.storage) }
@@ -816,6 +866,53 @@ struct ContentView: View {
             Button("Отмена", role: .cancel) { model.confirm(false) }
         } message: {
             Text("\(model.connectionSummary)\n\nКод: \(model.verificationCode ?? "")\nСверьте код на обоих устройствах. Для чата понадобится отдельное приглашение.")
+        }
+    }
+}
+
+private struct RadiusBellPanel: View {
+    @ObservedObject var model: NearbyModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var code = ""
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment:.leading, spacing:18) {
+                    Image(systemName:"bell.badge.fill").font(.largeTitle).foregroundColor(.mint)
+                    Text("Совпадения на iPhone").font(.title2.bold())
+                    Text("На заблокированном экране появится сигнал о совпадении или приглашении. В нём нет имени, темы и геопозиции. Чат открывается только по взаимному выбору.")
+                        .foregroundColor(.secondary)
+                    if model.bellReady {
+                        Label("Уведомления подключены", systemImage:"checkmark.circle.fill").foregroundColor(.mint)
+                        Button("Проверить уведомления") { model.configureBell("test") }
+                            .buttonStyle(.borderedProminent).tint(.teal).disabled(model.bellBusy)
+                        Button("Отключить уведомления", role:.destructive) { model.configureBell("unlink") }
+                            .disabled(model.bellBusy)
+                    } else {
+                        Text("Подключить один раз · iOS 16.4+").font(.headline)
+                        Text("1. Откройте страницу в Safari. Нажмите «Поделиться» → «На экран Домой». Оставьте включённым «Открывать как веб-приложение».")
+                        Link(destination: RadiusExchange.alertsURL) {
+                            Label("Открыть «Совпадения»",systemImage:"safari")
+                        }.buttonStyle(.borderedProminent).tint(.teal)
+                        Text(RadiusExchange.alertsURL.absoluteString).font(.caption).textSelection(.enabled).foregroundColor(.secondary)
+                        Text("2. Запустите «Совпадения» с экрана «Домой». Разрешите уведомления и скопируйте код.")
+                        Text("3. Вернитесь сюда и вставьте код. Он действует 10 минут. Никому его не передавайте.")
+                        SecureField("Одноразовый код",text:$code)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .textFieldStyle(.roundedBorder)
+                        Button("Подключить") { model.configureBell("bind",code:code); code = "" }
+                            .buttonStyle(.borderedProminent).tint(.teal)
+                            .disabled(model.bellBusy || code.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                    }
+                    if !model.bellMessage.isEmpty {
+                        Text(model.bellMessage).font(.callout.weight(.medium)).foregroundColor(.mint)
+                    }
+                    Text("Не удаляйте значок «Совпадения». Отключение уведомлений не завершает поиск. Для этого нажмите «Стоп» на радаре и дождитесь подтверждения.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }.frame(maxWidth:.infinity, alignment:.leading).padding(20)
+            }
+            .navigationTitle("Уведомления").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Готово") { dismiss() } } }
         }
     }
 }

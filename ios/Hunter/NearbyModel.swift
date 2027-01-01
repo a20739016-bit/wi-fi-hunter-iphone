@@ -55,8 +55,127 @@ final class NearbyModel: NSObject, ObservableObject {
     @Published var recognizeContacts = false
     var byRadius: Bool { internet && !checkingPair }
     var radiusText: String { RadiusExchange.label(radius) }
+    @Published var radiusBackground = false {
+        didSet { if !running && oldValue != radiusBackground { publicDisclosure = false } }
+    }
+    var watching: Bool { byRadius && radiusBackground }
+    @Published private(set) var watchReady = false
+    @Published private(set) var leavingWatch = false
+    @Published var bellReady = RadiusStorage.bell != nil
+    @Published var bellMessage = ""
+    @Published var bellBusy = false
+    @Published var showBellSetup = false
+    private var leaveInFlight = false
+    private var nextLeave: TimeInterval = 0
     var radiusConsent: String {
-        "Интернет · до \(radiusText). Передать серверу один раз округлённую геопозицию и запрос на срок до 15 минут. Подходящие участники увидят условия и диапазон расстояния. Стоп или сворачивание завершат поиск."
+        let term = watching ? "Искать и при блокировке до «Стоп», взаимного выбора или конца указанного времени. Без срока запрос останется на сервере до отключения." :
+            "Искать до 15 минут. Стоп или сворачивание завершат поиск."
+        return "До \(radiusText). Разрешаю передать серверу запрос и одну округлённую точку. Подходящие участники увидят условия и диапазон расстояния. " + term
+    }
+    private var currentPublication: Data {
+        guard watching else { return publicData }
+        return RadiusTicket.display(publicData, Int64(Date().timeIntervalSince1970 / 60))
+    }
+    // Called at launch and on foregrounding. Never re-take a location, re-join,
+    // re-send an invitation or inherit a chat approval from an earlier scene.
+    func resumeRadius() {
+        guard !running, !inBackground, UIApplication.shared.applicationState == .active,
+              let saved = RadiusTicket.read() else { return }
+        if saved.ending { leaveWatch(saved); return }
+        let now = Int64(Date().timeIntervalSince1970 / 60)
+        guard let item = PublicPreview.decode(RadiusTicket.display(saved.card, now), now: now) else {
+            leaveWatch(saved)
+            status = "Время запроса закончилось. Проверяем удаление."
+            return
+        }
+        internet = true; radius = saved.radius; radiusBackground = true
+        publicData = saved.card
+        category = item.card.category; action = item.card.action
+        topic = item.card.confirmed?.label(category) ?? item.card.topic
+        local = item.card; confirmedCard = item.card; publicDisclosure = true
+        results.clear(); knownEndpoints.removeAll()
+        let run = DualSearch(nonce: item.nonce)
+        radio = run
+        discoveryWait = DiscoveryWait(now: ProcessInfo.processInfo.systemUptime, active: true)
+        discoverySince = .infinity
+        searchDeadline = .infinity; publicationEnds = .infinity
+        searchMode = "интернет в фоне · до " + radiusText
+        preparationReport = "Восстанавливаем поиск от прежней точки без повторной геопозиции."
+        diagnostics.begin(bluetoothOnly:false); diagnostics.record(.starting)
+        running = true; connected = false; peer = nil; session = nil
+        onlineNetwork = true; onlineAutoInvite = false; onlineChatShown = false
+        let net = RadiusExchange(resuming:saved)
+        onlineSearch = net
+        listen(net, run)
+    }
+    private func leaveWatch(_ ticket: RadiusTicket) {
+        guard !leaveInFlight else { return }
+        leavingWatch = true
+        leaveInFlight = true
+        var pending = ticket
+        pending.ending = true
+        do { try pending.save() } catch { status = "Не удалось записать отмену. Дождитесь ответа сервера." }
+        RadiusExchange.command(ticket.token, ["op":"leave"]) { [weak self] code, body in
+            guard let self else { return }
+            self.leaveInFlight = false
+            if (code == 200 && body["left"] as? Bool == true) || code == 410 {
+                ticket.remove()
+                self.leavingWatch = false
+                if !self.running && self.status.hasPrefix("Завершаем") { self.status = "Поиск остановлен. Запрос удалён." }
+            } else {
+                self.nextLeave = ProcessInfo.processInfo.systemUptime + 12
+                if !self.running { self.status = "Завершаем поиск. До подтверждения сервером запрос может оставаться видимым. Проверьте сеть." }
+            }
+        }
+    }
+    func retryRadiusStop() {
+        if let saved = RadiusTicket.read(), leavingWatch || saved.ending { leaveWatch(saved) }
+    }
+    func configureBell(_ action: String, code: String = "") {
+        guard !bellBusy, ["bind","test","unlink"].contains(action) else { return }
+        let value = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let existing = RadiusStorage.bell
+        let key = existing ?? RadiusTicket.random()
+        var body: [String:Any] = ["op":action]
+        if action == "bind" {
+            guard value.utf8.count == 32, RadiusStorage.valid(value + value) else {
+                bellMessage = "Вставьте код из 32 знаков с экрана «Совпадения»."; return
+            }
+            body["code"] = value; body["consent"] = true
+        } else if existing == nil { bellReady = false; return }
+        bellBusy = true; bellMessage = "Соединяемся…"
+        RadiusExchange.command(key, body, bell:true) { [weak self] status, reply in
+            guard let self else { return }
+            self.bellBusy = false
+            if status == 410 && action == "bind" {
+                self.bellMessage = "Этот код уже использован или истёк. Получите новый в «Совпадениях»."; return
+            }
+            if status == 429 { self.bellMessage = "Повторите пробу через 30 секунд."; return }
+            if (action == "test" && status == 410) || (action == "unlink" && status == 200 && reply["linked"] as? Bool == false) {
+                RadiusStorage.delete("bell"); self.bellReady = false
+                self.bellMessage = "Уведомления отключены. Это не останавливает сам поиск."; return
+            }
+            guard status == 200 else {
+                self.bellMessage = "Подтверждения нет. Проверьте интернет и повторите."; return
+            }
+            if action == "test" && reply["accepted"] as? Bool == true {
+                self.bellMessage = "Apple приняла пробное уведомление. Проверьте Центр уведомлений и режим фокусирования."; return
+            }
+            guard action == "bind", reply["linked"] as? Bool == true else { self.bellMessage = "Подключение не подтверждено."; return }
+            do { try RadiusStorage.put(Data(key.utf8), name:"bell") } catch {
+                if existing == nil { RadiusExchange.command(key, ["op":"unlink"], bell:true) }
+                self.bellMessage = "Не удалось сохранить подключение."; return
+            }
+            self.bellReady = true; self.bellMessage = "Подключено. Отправьте пробное уведомление."
+            if let active = self.onlineSearch?.ticket, !self.connected {
+                RadiusExchange.command(active.token, ["op":"alerts","bell":key]) { [weak self] result, data in
+                    guard let self, self.onlineSearch?.ticket?.token == active.token else { return }
+                    if result != 200 || data["linked"] as? Bool != true {
+                        self.bellMessage = "Уведомления подключены для новых поисков. Перезапустите текущий запрос, чтобы включить их и для него."
+                    }
+                }
+            }
+        }
     }
     private var locator: RadiusLocation?
     private var onlineSearch: RadiusExchange?
@@ -78,7 +197,13 @@ final class NearbyModel: NSObject, ObservableObject {
                   self.running, !self.inBackground, self.byRadius else { return }
             self.locator = nil
             guard self.hasLivePublication else { self.fail("Подтвердите запрос ещё раз."); return }
-            let net = RadiusExchange(publication: self.publicData, latE4: lat, lonE4: lon, radius: self.radius)
+            let net = RadiusExchange(publication: self.publicData, latE4: lat, lonE4: lon, radius: self.radius,
+                                     watch: self.watching, bell: RadiusStorage.bell)
+            if let ticket = net.ticket {
+                do { try ticket.save() } catch {
+                    self.fail("Не удалось сохранить управление фоновым поиском. Проверьте свободное место."); return
+                }
+            }
             self.onlineSearch = net
             self.listen(net, run)
         }, fail: { [weak self, weak run] reason in
@@ -87,6 +212,11 @@ final class NearbyModel: NSObject, ObservableObject {
     }
     private func listen(_ net: RadiusExchange, _ run: DualSearch) {
         status = "Подключаем поиск через интернет…"
+        net.onWatch = { [weak self, weak net] linked in
+            guard let self, let net, self.onlineSearch === net else { return }
+            if !self.watchReady { self.watchReady = true }
+            if self.bellReady != linked { self.bellReady = linked }
+        }
         net.onNetwork = { [weak self, weak net] ok in
             guard let self, let net, self.onlineSearch === net else { return }
             self.onlineNetwork = ok
@@ -103,8 +233,11 @@ final class NearbyModel: NSObject, ObservableObject {
             guard let self, let net, let run, self.radio === run, self.onlineSearch === net, self.peer == nil,
                   self.hasLivePublication, self.discoveryWait.active, !self.inBackground,
                   let approval = self.consent, approval.canEstablish(),
-                  let preview = PublicPreview.decode(match.data, now: Int64(Date().timeIntervalSince1970 / 60)),
-                  preview == approval.preview, self.canCompare(match.id) else { return false }
+                  let preview = PublicPreview.decode(match.display(Int64(Date().timeIntervalSince1970 / 60)), now: Int64(Date().timeIntervalSince1970 / 60)),
+                  preview.nonce == approval.preview.nonce, PublicPreview.sameCard(preview.card, approval.preview.card),
+                  self.canCompare(match.id) else { return false }
+            net.ticket?.remove()
+            self.watchReady = false
             self.peer = match.id; self.results.connecting(match.id)
             for person in self.results.people where person.id != match.id { self.results.lost(person.id) }
             self.status = "Оба согласны. Открываем защищённый канал…"
@@ -131,14 +264,18 @@ final class NearbyModel: NSObject, ObservableObject {
         if expiredChoice { consent?.reject(); consent = nil }
         let now = Int64(Date().timeIntervalSince1970 / 60)
         let valid = cards.filter { row in
-            guard let preview = PublicPreview.decode(row.data, now: now), preview.nonce != run.nonce else { return false }
+            guard let preview = PublicPreview.decode(row.display(now), now: now), preview.nonce != run.nonce else { return false }
             return local.matching(preview.card, nowMinutes: now).matched
         }
         let ids = Set(valid.map(\.id))
         knownEndpoints = knownEndpoints.filter { ids.contains($0.key) }
         results.retainOnline(ids)
         for row in valid {
-            if knownEndpoints[row.id] == nil { recordPreview(row.id, row.data) }
+            if knownEndpoints[row.id] == nil { recordPreview(row.id, row.display(now)) }
+            else if row.watch, let old = results.people.first(where: { $0.id == row.id })?.preview,
+                    old.expiresAt <= now + 4 {
+                results.advertised(row.id, data: row.display(now), now: now, local: local)
+            }
             results.annotate(row.id, meters: row.meters, wants: row.wants, selected: row.id == net.selected)
         }
         if expiredChoice { status = "Приглашение больше не действует. Поиск продолжается." }
@@ -236,6 +373,7 @@ final class NearbyModel: NSObject, ObservableObject {
     @Published private(set) var checkingPair = false
     private var searchMode = "не запускался"
     var waitingHint: String {
+        if watching { return watchReady ? "Сервер ищет от места запуска даже при блокировке. Для ответа откройте приложение." : "Дождитесь подтверждения сервера перед блокировкой." }
         if byRadius { return "На обоих телефонах включите поиск через интернет и оставьте приложение открытым. Учитывается меньший радиус." }
         if checkingPair && street != nil {
             if let progress = diagnostics.pairProgress { return progress }
@@ -415,7 +553,7 @@ final class NearbyModel: NSObject, ObservableObject {
         return "Пока нет карточек. Оставьте поиск открытым. " + networkHint
     }
     var searchCountdown: String? {
-        guard running, ready, !connected else { return nil }
+        guard running, ready, !connected, !watching else { return nil }
         let sessionLeft = searchDeadline - ProcessInfo.processInfo.systemUptime
         let cardLeft = publicationEnds - Date().timeIntervalSince1970
         let seconds = max(0, Int(ceil(min(sessionLeft, cardLeft))))
@@ -511,11 +649,14 @@ final class NearbyModel: NSObject, ObservableObject {
         }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
+            if self.leavingWatch && !self.leaveInFlight && ProcessInfo.processInfo.systemUptime >= self.nextLeave {
+                self.retryRadiusStop()
+            }
             if self.running && self.session?.chatId == nil && !self.withinSearchWindow { self.fail("Поиск истёк. Запустите заново"); return }
             self.session?.tick()
             self.tickOnline()
             if self.connected && self.session?.recovering != true { self.meet.tick() }
-            if self.running && !self.connected && PublicPreview.decode(self.publicData, now: Int64(Date().timeIntervalSince1970 / 60)) == nil { self.fail("Срок публичной карточки истёк. Запустите поиск заново"); return }
+            if self.running && !self.connected && PublicPreview.decode(self.currentPublication, now: Int64(Date().timeIntervalSince1970 / 60)) == nil { self.fail("Срок публичной карточки истёк. Запустите поиск заново"); return }
             if self.peer != nil && !self.connected && self.consent?.valid() != true { self.fail("Срок карточки или ожидания согласия истёк"); return }
             self.expireDeferred()
             for (id, link) in Array(self.streetLinks) where self.streetLinks[id] === link { link.tick() }
@@ -552,6 +693,10 @@ final class NearbyModel: NSObject, ObservableObject {
     private func beginSearch(pairCheck: Bool) {
         guard !running else { return }
         let useInternet = !pairCheck && internet
+        if useInternet && (leavingWatch || RadiusTicket.read() != nil) {
+            retryRadiusStop()
+            status = "Сначала дождитесь остановки предыдущего поиска."; return
+        }
         let useBluetooth = pairCheck || (bluetoothOnly && !useInternet)
         searchMode = pairCheck ? "проверка двух телефонов · автоматический Bluetooth"
                                : (useBluetooth ? "запрос · автоматический Bluetooth" : "запрос Nearby")
@@ -586,12 +731,12 @@ final class NearbyModel: NSObject, ObservableObject {
         refreshedDiscovery = false
         refresh.cancel()
         running = true; connected = false; peer = nil; session = nil
-        searchDeadline = ProcessInfo.processInfo.systemUptime + 900
-        publicationEnds = TimeInterval(publication.expiresAt) * 60
+        searchDeadline = watching ? .infinity : ProcessInfo.processInfo.systemUptime + 900
+        publicationEnds = watching ? .infinity : TimeInterval(publication.expiresAt) * 60
         sentMatchAlert = false
-        UIApplication.shared.isIdleTimerDisabled = !useBluetooth || pairCheck || !backgroundEnabled
+        UIApplication.shared.isIdleTimerDisabled = !watching && (!useBluetooth || pairCheck || !backgroundEnabled)
         if useInternet {
-            searchMode = "интернет · до " + radiusText
+            searchMode = (watching ? "интернет в фоне · до " : "интернет · до ") + radiusText
             preparationReport = "Одна позиция при запуске. Координаты скрыты от участников."
             startRadius(run)
             return
@@ -653,11 +798,17 @@ final class NearbyModel: NSObject, ObservableObject {
         if active {
             inBackground = false
             clearSearchAlerts()
+            resumeRadius()
         }
         guard running else { return }
         // A permission sheet is merely inactive. Only a real background
         // transition can stop Nearby, verification, radar or an open chat.
         if background {
+            if watching, let net = onlineSearch, net.ticket != nil, !net.paired, peer == nil, !connected {
+                finish(parking:true)
+                inBackground = true
+                return
+            }
             guard backgroundEnabled, street != nil, peer == nil, !connected, verify == nil else {
                 fail("Приложение свёрнуто. Поиск и связь остановлены.")
                 return
@@ -800,10 +951,18 @@ final class NearbyModel: NSObject, ObservableObject {
         handler?(allowed)
         if !allowed && running { stop(); status = "Подключение отклонено" }
     }
-    func stop() {
+    func stop() { finish(parking: false) }
+    private func finish(parking: Bool) {
         let closingOnline = byRadius && running
         locator?.cancel(); locator = nil
-        onlineSearch?.stop(); onlineSearch = nil
+        let active = onlineSearch?.ticket
+        let paired = onlineSearch?.paired == true
+        onlineSearch?.stop(parking:parking); onlineSearch = nil
+        watchReady = false
+        if let active, !parking {
+            if paired { RadiusExchange.command(active.token, ["op":"leave"]) }
+            else { leaveWatch(active) }
+        }
         onlineAutoInvite = false; onlineChatShown = false
         knownContacts.removeAll()
         deferred.clear()
@@ -843,7 +1002,8 @@ final class NearbyModel: NSObject, ObservableObject {
         manager?.delegate = nil; advertiser?.delegate = nil; discoverer?.delegate = nil
         advertiser = nil; discoverer = nil; manager = nil; peer = nil
         UIApplication.shared.isIdleTimerDisabled = false
-        status = "Остановлено"; objectWillChange.send()
+        status = parking ? "Проверим поиск при возврате." : leavingWatch ? "Завершаем поиск. Ждём подтверждения сервера…" : "Остановлено"
+        objectWillChange.send()
     }
     private func fail(_ reason: String) { stop(); status = reason }
     func invite() { session?.invite(); objectWillChange.send() }
@@ -855,7 +1015,7 @@ final class NearbyModel: NSObject, ObservableObject {
 private extension NearbyModel {
     var hasLivePublication: Bool {
         withinSearchWindow &&
-        PublicPreview.decode(publicData, now: Int64(Date().timeIntervalSince1970 / 60)) != nil
+        PublicPreview.decode(currentPublication, now: Int64(Date().timeIntervalSince1970 / 60)) != nil
     }
 
     func startStreet(_ run: DualSearch) {

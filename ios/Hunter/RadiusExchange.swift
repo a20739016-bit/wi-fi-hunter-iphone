@@ -7,6 +7,73 @@ struct RadiusCard {
     let data: Data
     let meters: Int
     let wants: Bool
+    let watch: Bool
+    init(id: String, data: Data, meters: Int, wants: Bool, watch: Bool = false) {
+        self.id = id; self.data = data; self.meters = meters; self.wants = wants; self.watch = watch
+    }
+    func display(_ now: Int64) -> Data {
+        watch ? RadiusTicket.display(data, now) : data
+    }
+}
+
+/// A server-accepted publication. Never saved with coordinates, a peer or a grant to chat.
+struct RadiusTicket: Codable {
+    let token: String
+    let card: Data
+    let radius: Int
+    var ending = false
+    init(card: Data, radius: Int) {
+        token = Self.random()
+        self.card = card
+        self.radius = radius
+    }
+    static func random() -> String {
+        SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
+    }
+    // Only the TTL of the on-screen copy is renewed. Keep the original NH08/NH09
+    // bytes in the mutual handshake. The card's requested time is validated as usual.
+    static func display(_ original: Data, _ now: Int64) -> Data {
+        guard (58...131).contains(original.count), (1...100000000).contains(now) else { return original }
+        var copy = Data(original)
+        var expiry = UInt32(now + 15).bigEndian
+        withUnsafeBytes(of: &expiry) { copy.replaceSubrange(14..<18, with: $0) }
+        return copy
+    }
+    private static let name = "active"
+    static func read() -> Self? {
+        guard let item = try? JSONDecoder().decode(Self.self, from: RadiusStorage.fetch(name)),
+              RadiusStorage.valid(item.token), RadiusExchange.radii.contains(item.radius) else { return nil }
+        return item
+    }
+    func save() throws { try RadiusStorage.put(JSONEncoder().encode(self), name: Self.name) }
+    func remove() {
+        if Self.read()?.token == token { RadiusStorage.delete(Self.name) }
+    }
+}
+
+enum RadiusStorage {
+    static func valid(_ secret: String) -> Bool {
+        secret.utf8.count == 64 && secret.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+    private static func file(_ name: String) throws -> URL {
+        let fm = FileManager.default
+        var root = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("HunterRadius", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        var attrs = URLResourceValues()
+        attrs.isExcludedFromBackup = true
+        try root.setResourceValues(attrs)
+        return root.appendingPathComponent(name)
+    }
+    static func put(_ data: Data, name: String) throws {
+        try data.write(to: file(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+    static func fetch(_ name: String) throws -> Data { try Data(contentsOf: file(name)) }
+    static func delete(_ name: String) { if let url = try? file(name) { try? FileManager.default.removeItem(at: url) } }
+    static var bell: String? {
+        guard let data = try? fetch("bell"), let key = String(data: data, encoding: .utf8), valid(key) else { return nil }
+        return key
+    }
 }
 
 private final class RadiusRedirectGuard: NSObject, URLSessionTaskDelegate {
@@ -16,7 +83,7 @@ private final class RadiusRedirectGuard: NSObject, URLSessionTaskDelegate {
     }
 }
 
-/// One consented, foreground search. No account IDs or location in chat packets.
+/// A single search with optional server-side matching while the device sleeps. No account IDs or location in chat packets.
 /// The main thread owns the queue. Resend the same batch number until acknowledged.
 final class RadiusExchange {
     static let endpoint = URL(string: "https://wifi-hunter-radius.erohine05.chatgpt.site/api/near")!
@@ -35,7 +102,9 @@ final class RadiusExchange {
     }
     private let publication: Data
     let radius: Int
-    private let token = SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
+    let ticket: RadiusTicket?
+    private let token: String
+    var onWatch: (Bool) -> Void = { _ in }
     private var join: [String:Any]?
     private var me: String?
     private var chosen: RadiusCard?
@@ -62,11 +131,26 @@ final class RadiusExchange {
     var onData: (Data) -> Void = { _ in }
     var onFailure: (String) -> Void = { _ in }
     var onNetwork: (Bool) -> Void = { _ in }
-    init(publication: Data, latE4: Int, lonE4: Int, radius: Int) {
+    init(publication: Data, latE4: Int, lonE4: Int, radius: Int, watch: Bool = false, bell: String? = nil) {
+        let saved = watch ? RadiusTicket(card: publication, radius: radius) : nil
+        self.ticket = saved
+        self.token = saved?.token ?? RadiusTicket.random()
         self.publication = publication
         self.radius = radius
         self.join = ["op":"join","consent":true,"latE4":latE4,"lonE4":lonE4,
                      "radius":radius,"card":publication.base64EncodedString()]
+        if watch {
+            join?["watch"] = true
+            join?["backgroundConsent"] = true
+            if let bell { join?["bell"] = bell }
+        }
+    }
+    init(resuming ticket: RadiusTicket) {
+        self.publication = ticket.card
+        self.ticket = ticket
+        self.token = ticket.token
+        self.radius = ticket.radius
+        self.join = ["op":"resume"]
     }
     func choose(_ id: String) {
         guard !stopped, !paired, chosen == nil, let row = cards.first(where: { $0.id == id }) else { return }
@@ -121,12 +205,16 @@ final class RadiusExchange {
         if version == nil || version == revision { action = nil }
         guard let pair = result["pair"] as? [String:Any] else {
             guard !paired, let list = result["cards"] as? [[String:Any]], list.count <= 41 else { throw Failure.invalid }
+            if ticket != nil {
+                guard result["watch"] as? Bool == true else { throw Failure.invalid }
+                onWatch(result["linked"] as? Bool == true)
+            }
             cards = list.compactMap { row -> RadiusCard? in
                 guard let other = row["id"] as? String, other != id, Self.valid(other),
                       let meters = row["meters"] as? Int, Self.radii.contains(meters), meters <= radius,
                       let raw = row["card"] as? String, let data = Data(base64Encoded: raw),
                       (58...131).contains(data.count), data != publication else { return nil }
-                return RadiusCard(id: other, data: data, meters: meters, wants: row["wants"] as? Bool == true)
+                return RadiusCard(id: other, data: data, meters: meters, wants: row["wants"] as? Bool == true, watch: row["watch"] as? Bool == true)
             }
             if action == nil && selected != (result["selected"] as? String) { chosen = nil }
             onCards(cards)
@@ -175,8 +263,19 @@ final class RadiusExchange {
             ack += 1
         }
     }
-    private func post(_ body: [String:Any]) -> URLRequest {
-        var request = URLRequest(url: Self.endpoint, cachePolicy: .reloadIgnoringLocalCacheData)
+    static let alertsURL = URL(string: "https://wifi-hunter-radius.erohine05.chatgpt.site/alerts/")!
+    private static let bellAPI = endpoint.deletingLastPathComponent().appendingPathComponent("bell")
+    static func command(_ token: String, _ body: [String:Any], bell: Bool = false,
+                        completion: @escaping (Int,[String:Any]) -> Void = { _,_ in }) {
+        let request = post(body, token:token, url:bell ? bellAPI : endpoint)
+        transport.dataTask(with:request) { data,response,_ in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let parsed = data.flatMap { $0.count <= 4096 ? (try? JSONSerialization.jsonObject(with:$0)) as? [String:Any] : nil }
+            DispatchQueue.main.async { completion(code, parsed ?? [:]) }
+        }.resume()
+    }
+    private static func post(_ body: [String:Any], token: String, url: URL = endpoint) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = "POST"
         request.setValue(token, forHTTPHeaderField: "X-Hunter-Token")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -193,7 +292,7 @@ final class RadiusExchange {
     private func send() {
         guard started, !stopped, task == nil else { return }
         let version = revision
-        task = Self.transport.dataTask(with: post(request())) { [weak self] data, response, _ in
+        task = Self.transport.dataTask(with: Self.post(request(), token:token)) { [weak self] data, response, _ in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
                 guard let self, !self.stopped else { return }
@@ -213,7 +312,8 @@ final class RadiusExchange {
                 case 400,401,403,409,413: self.onFailure("Проверьте время телефона, радиус и данные запроса.")
                 default:
                     self.errors += 1; self.onNetwork(false)
-                    if self.errors >= 5 { self.onFailure("Нет связи с поиском. Проверьте интернет или выберите Bluetooth.") }
+                    if self.ticket != nil && !self.paired { self.schedule(min(30, 2.5 * Double(self.errors))) }
+                    else if self.errors >= 5 { self.onFailure("Нет связи с поиском. Проверьте интернет или выберите Bluetooth.") }
                     else { self.schedule(2.5) }
                 }
             }
@@ -224,13 +324,15 @@ final class RadiusExchange {
         guard !stopped, !started else { return }
         started = true; send()
     }
-    func stop() {
+    func stop(parking: Bool = false) {
         if stopped { return }
         stopped = true
         next?.cancel(); next = nil; task?.cancel(); task = nil
         channel?.dispose(); channel = nil
         action = nil; join = nil; chosen = nil; cards = []; outgoing = []; packet = nil
-        if started { Self.transport.dataTask(with: post(["op":"leave"])).resume() }
+        // The owner persists a pending leave for durable cards until the server confirms.
+        if started && ticket == nil { Self.command(token, ["op":"leave"]) }
+        if started && ticket != nil && parking { Self.command(token, ["op":"park"]) }
     }
 }
 #endif

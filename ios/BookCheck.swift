@@ -14,6 +14,30 @@ struct BookCheck {
         let second = try PublicPreview.create(card, now: now, nonce: 72).encode(now: now)
         let ids = [String(repeating:"a", count:32),String(repeating:"b", count:32)]
         let ads = [first,second]
+        let dayLater = now + 24 * 60
+        let live = RadiusExchange(publication:first, latE4:123, lonE4:456, radius:10000,
+                                  watch:true, bell:RadiusTicket.random())
+        let query = live.request()
+        precondition(query["watch"] as? Bool == true && query["backgroundConsent"] as? Bool == true)
+        guard let ticket = live.ticket else { throw BookFailure.invalid }
+        let bytes = try JSONEncoder().encode(ticket)
+        let saved = try JSONDecoder().decode(RadiusTicket.self, from:bytes)
+        let restored = RadiusExchange(resuming:saved)
+        precondition(restored.request().count == 1 && restored.request()["op"] as? String == "resume")
+        precondition(saved.card == first && saved.token == ticket.token && !saved.ending)
+        let watched: [String:Any] = ["id":ids[1],"meters":10000,"watch":true,"card":second.base64EncodedString()]
+        try restored.receive(["id":ids[0],"watch":true,"linked":true,"cards":[watched]])
+        guard let hit = restored.cards.first else { throw BookFailure.invalid }
+        precondition(hit.data == second && hit.watch && restored.selected == nil)
+        precondition(PublicPreview.decode(second,now:dayLater) == nil)
+        precondition(PublicPreview.decode(hit.display(dayLater),now:dayLater)?.nonce == 72)
+        precondition(PublicPreview.decode(RadiusTicket.display(first,dayLater),now:dayLater)?.nonce == 71)
+        precondition(RadiusCard(id:hit.id,data:second,meters:10000,wants:false).display(dayLater) == second)
+        restored.choose(hit.id)
+        precondition(restored.request()["op"] as? String == "select" && !restored.paired)
+        restored.stop(parking:true)
+        precondition(restored.selected == nil && restored.cards.isEmpty)
+        print("PASS Radius watch opt-in, 24h card display, fixed point resume, consent reset")
         let devices = ads.map { RadiusExchange(publication:$0, latE4:0, lonE4:0, radius:10000) }
         var chats = [Session?](repeating:nil, count:2)
         var channels = [StreetLink?](repeating:nil, count:2)
