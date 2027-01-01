@@ -5,7 +5,9 @@ import Combine
 /// Only an explicit, confirmed action in the foreground may create a grant.
 /// The phone's existing unlocked session can continue with the screen locked.
 /// Never restore a grant from disk or try to launch in response to a peer.
-@MainActor final class BackgroundSharing: NSObject, ObservableObject, CLLocationManagerDelegate {
+@MainActor final class BackgroundSharing: NSObject, ObservableObject, @preconcurrency CLLocationManagerDelegate {
+    // Core Location calls this delegate on the run loop that created the
+    // manager. Creation and delegate use stay on the main actor.
     static let shared = BackgroundSharing()
     @Published private(set) var sharing = [String:Int64]()
     @Published private(set) var gpsStatus = "Ваша геопозиция не передаётся"

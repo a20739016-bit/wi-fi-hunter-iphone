@@ -93,14 +93,15 @@ def test(work, out, hold):
     published = False
     try:
         print("Booting iPhone 15 iOS", runtime["version"], flush=True)
-        sim("bootstatus", "-b", timeout=215)
+        sim("boot", timeout=120)
         dd = work / "dd-sim"
         sp.run(["xcodebuild", "-quiet", "-project", "NearbyHunter.xcodeproj", "-scheme", "Hunter",
-                "-configuration", "Release", "-sdk", "iphonesimulator", "-destination", "id=" + udid,
-                "-derivedDataPath", str(dd), "-jobs", "3", "-clonedSourcePackagesDir", str(work / "dd/SourcePackages"),
-                "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "COMPILER_INDEX_STORE_ENABLE=NO",
-                "DEBUG_INFORMATION_FORMAT=dwarf", "build"], check=True, timeout=540)
-        sim("install", str(dd / "Build/Products/Release-iphonesimulator/Hunter.app"))
+                "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=" + udid,
+                "-derivedDataPath", str(dd), "-jobs", "3", "-skipPackageUpdates", "-clonedSourcePackagesDirPath", str(work / "dd/SourcePackages"),
+                "CODE_SIGN_IDENTITY=-", "ONLY_ACTIVE_ARCH=YES", "COMPILER_INDEX_STORE_ENABLE=NO",
+                "DEBUG_INFORMATION_FORMAT=dwarf", "build"], check=True, timeout=730)
+        sim("bootstatus", timeout=200)
+        sim("install", str(dd / "Build/Products/Debug-iphonesimulator/Hunter.app"))
         state = Path(sim("get_app_container", APP, "data")) / "Documents"
         sim("privacy", "grant", "location", APP)
         sim("location", "set", "0.0000,1.0000")

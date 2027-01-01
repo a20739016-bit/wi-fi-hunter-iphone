@@ -78,7 +78,9 @@ private struct TraccarDestination: Identifiable {
     }
 }
 
-@MainActor private final class TraccarSender: NSObject, ObservableObject, CLLocationManagerDelegate {
+@MainActor private final class TraccarSender: NSObject, ObservableObject, @preconcurrency CLLocationManagerDelegate {
+    // Core Location calls this delegate on the run loop that created the
+    // manager. Creation and delegate use stay on the main actor.
     @Published private(set) var busy = false
     @Published var note = ""
     private var manager: CLLocationManager?
