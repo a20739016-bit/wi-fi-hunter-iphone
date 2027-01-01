@@ -5,6 +5,110 @@ import CryptoKit
 /// Runs without a network during the native device build, from the ios directory.
 @main
 struct BookCheck {
+    static func radiusChecks(_ a: ChatArchive, _ b: ChatArchive) throws {
+        let now = Int64(Date().timeIntervalSince1970 / 60)
+        let request = ConfirmedRequest(topicId: "coffee", timeMode: "any", budgetMode: "unspecified")
+        let card = Card(category: "social", action: "together", topic: request.summary("social", offset: 0),
+                        createdAtMinutes: now, utcOffsetMinutes: 0, confirmed: request)
+        let first = try PublicPreview.create(card, now: now, nonce: 71).encode(now: now)
+        let second = try PublicPreview.create(card, now: now, nonce: 72).encode(now: now)
+        let ids = [String(repeating:"a", count:32),String(repeating:"b", count:32)]
+        let ads = [first,second]
+        let devices = ads.map { RadiusExchange(publication:$0, latE4:0, lonE4:0, radius:10000) }
+        var chats = [Session?](repeating:nil, count:2)
+        var channels = [StreetLink?](repeating:nil, count:2)
+        var next = [Int](repeating:0, count:2)
+        var inbox: [[Int:String]] = [[:],[:]]
+        var time: TimeInterval = 10
+        var paired = false
+        for i in 0...1 {
+            let client = devices[i]
+            client.onPair = { row in
+                guard let preview = PublicPreview.decode(row.data, now: now) else { return false }
+                let consent = ConnectionConsent(local:card, preview:preview)
+                return paired && row.id == ids[1-i] && consent.approve() && consent.canEstablish()
+            }
+            client.onConnected = { _, link in
+                channels[i] = link
+                let chat = Session(local:card, clock:{time}, wallClock:{now}, expectedRemote:card) { data in
+                    precondition(link.sendData(data))
+                }
+                chats[i] = chat
+                chat.start()
+            }
+            client.onData = { data in chats[i]?.receive(data) }
+            client.onFailure = { reason in fatalError(reason) }
+            let join = client.request()
+            precondition(join["consent"] as? Bool == true && join["radius"] as? Int == 10000)
+            let other: [String:Any] = ["id":ids[1-i],"card":ads[1-i].base64EncodedString(),"meters":10000,"wants":i == 1]
+            try client.receive(["id":ids[i],"cards":[other],"selected":""])
+            precondition(client.cards.count == 1 && client.cards[0].meters == 10000)
+            client.choose(ids[1-i])
+            precondition(client.request()["target"] as? String == ids[1-i] && chats[i] == nil)
+        }
+        paired = true
+        var didRetry = false
+        func pump() throws {
+            for _ in 0..<18 {
+                for i in 0...1 {
+                    let body = devices[i].request()
+                    if let batch = body["packet"] as? String, let seq = body["seq"] as? Int {
+                        if !didRetry {
+                            precondition(devices[i].request()["packet"] as? String == batch)
+                            didRetry = true
+                        }
+                        precondition(seq == next[i] + 1)
+                        next[i] = seq
+                        inbox[1-i][seq] = batch
+                    }
+                    let n = (body["ack"] as? Int ?? 0) + 1
+                    var reply: [String:Any] = ["id":ids[i],"sent":next[i],
+                        "pair":["id":ids[1-i],"card":ads[1-i].base64EncodedString()]]
+                    if let packet = inbox[i][n] { reply["packet"]=packet; reply["seq"]=n }
+                    try devices[i].receive(reply)
+                }
+            }
+        }
+        try pump()
+        guard let x = chats[0], let y = chats[1] else { throw BookFailure.invalid }
+        precondition(x.canInvite && y.canInvite && x.chatId == nil)
+        x.invite(); try pump(); precondition(y.incoming != nil && x.chatId == nil)
+        y.respond(true); try pump(); precondition(x.chatId != nil && x.chatId == y.chatId)
+        precondition(x.send("Привет с iPhone")); try pump()
+        precondition(y.send("Вижу тебя")); try pump()
+        precondition(x.lines.count == 2 && y.lines.count == 2 && x.lines[0].status == "Доставлено" && y.lines[1].status == "Доставлено")
+        x.findEachOther(); try pump(); precondition(x.findIndex == nil && y.findAsked && y.findIndex == nil)
+        y.findEachOther(); try pump(); precondition(x.findIndex != nil && x.findIndex == y.findIndex)
+        time += 46; precondition(x.findIndex == nil && y.findIndex == nil)
+        x.saveContact { try RememberPeer.make(storage:a, mine:71, theirs:72, name:"Ира") }
+        try pump()
+        precondition(!x.bookSaved && y.saveOffered && !y.bookSaved)
+        y.saveContact { try RememberPeer.make(storage:b, mine:72, theirs:71, name:"Ян") }
+        try pump()
+        guard let xid = y.contact, let yid = x.contact, let left = try a.book.find(yid), let right = try b.book.find(xid)
+        else { throw BookFailure.invalid }
+        precondition(x.bookSaved && y.bookSaved && left.secret == right.secret)
+        let saved = try a.load(yid)
+        precondition(saved?.lines.count == 2)
+        for client in devices { client.stop() }
+        print("PASS Radius native mutual selection, encrypted handshake, retry, two-way chat, save and shared color")
+        var frames: [[Data]] = [[],[]]
+        var familiar: [String] = []
+        let central = StreetLink(publicData: first, isPeripheral:false) { frames[1].append($0); return true }
+        let peripheral = StreetLink(publicData:second, isPeripheral:true) { frames[0].append($0); return true }
+        central.onPreview = { [weak central] _ in central?.recognize([(yid,left.secret)]) }
+        peripheral.onPreview = { [weak peripheral] _ in peripheral?.recognize([(xid,right.secret)]) }
+        central.onKnown = { familiar.append($0) }
+        peripheral.onKnown = { familiar.append($0) }
+        peripheral.start(); central.start()
+        for _ in 0..<10 {
+            while !frames[0].isEmpty { let frame = frames[0].removeFirst(); central.receive(frame) }
+            while !frames[1].isEmpty { let frame = frames[1].removeFirst(); peripheral.receive(frame) }
+        }
+        precondition(familiar.sorted() == [xid,yid].sorted())
+        central.dispose(); peripheral.dispose()
+        print("PASS BLE recognition from ephemeral proofs before connection")
+    }
     static func main() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -72,6 +176,7 @@ struct BookCheck {
                                           envelope: "wh1." + altered.base64EncodedString(), now: now)
         precondition(rejected == nil)
         print("PASS BookRelay native CryptoKit, fresh nonces, UTF-8 round trip and altered tag rejection")
+        try radiusChecks(a,b)
         try checkWire(fields)
         try checkLive(fields)
     }

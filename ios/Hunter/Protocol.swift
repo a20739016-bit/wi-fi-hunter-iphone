@@ -66,7 +66,8 @@ final class Session {
     private(set) var lines: [ChatLine] = []
     var notice = "Ожидаем карточку"
     var draft = ""
-    private let memory: RememberPeer?
+    private var memory: RememberPeer?
+    private let preauthorized: Bool
     private let invites: InviteGate
     private(set) var contact: String?
     private var pendingBook: BookLink?
@@ -126,6 +127,7 @@ final class Session {
     // new write. Only actively scheduled messages are eligible for replay.
     func pauseBle() {
         guard alive, !recovering else { return }
+        findMine = 0; findOther = 0
         recovering = true
         writeEpoch &+= 1
         for id in Array(retryAt.keys) { retryAt[id] = .infinity }
@@ -193,6 +195,106 @@ final class Session {
         } catch { notice = "Ошибка сохранения. Проверьте свободное место"; return false }
     }
     func saveDraft() { if alive && ready { save() } }
+    // A profile received after the chat starts lives in memory until both opt in.
+    private var pendingSave: PeerOffer?
+    private var pendingUntilSave: TimeInterval = 0
+    private var savingUntil: TimeInterval = 0
+    private var saveRetry: TimeInterval = 0
+    private var saveTries = 0
+    var saveOffered: Bool { pendingSave != nil && pendingUntilSave > clock() && !bookSaved }
+    var saving: Bool { chatId != nil && !bookSaved && savingUntil > clock() }
+    var saveTitle: String {
+        if bookSaved { return "Контакт сохранён" }
+        if saving { return "Ждём согласия на сохранение" }
+        return saveOffered ? "Сохранить друг друга" : "Добавить в контакты"
+    }
+    func saveContact(_ identity: () throws -> RememberPeer) {
+        guard let id = chatId, alive, !recovering, !bookSaved, !saving else { return }
+        if memory == nil {
+            do { memory = try identity() } catch { notice = "Не удалось открыть ключ контакта"; return }
+        }
+        savingUntil = clock() + 90
+        saveTries = 0
+        notice = "Запрос на сохранение отправлен"
+        if saveOffered, let pendingSave { acceptSave(id, pendingSave, reply: true) }
+        else { sendSave(id) }
+    }
+    private func sendSave(_ id: String) {
+        guard let memory else { return }
+        saveRetry = clock() + 5
+        saveTries += 1
+        emit(Wire(type: "SAVE", inviteId: id, profile: memory.offer))
+    }
+    private func acceptSave(_ id: String, _ offer: PeerOffer, reply: Bool) {
+        guard let memory, let remote else { return }
+        guard let key = memory.identify(offer), contact == nil || contact == key, let makeLink = memory.bookLink
+        else { notice = "Не удалось проверить профиль"; savingUntil = 0; return }
+        guard !memory.storage.blocked(key) else { abort("Этот профиль заблокирован"); return }
+        do {
+            let link = try makeLink(offer, key)
+            if !bookSaved {
+                if !ready {
+                    let old = try memory.storage.load(key)
+                    var ids = Set<String>()
+                    let combined = ((old?.lines ?? []) + lines).filter { ids.insert($0.id).inserted }
+                    var drafts = draft
+                    if let text = old?.draft, !text.isEmpty, text != draft {
+                        drafts = draft.isEmpty ? text : text + "\n" + draft
+                    }
+                    guard combined.count <= 500, drafts.utf16.count <= 2000 else {
+                        notice = "В истории мало места. Прежняя переписка сохранена"; savingUntil = 0; return
+                    }
+                    try memory.storage.save(SavedChat(peer: key, topic: remote.topic, draft: drafts,
+                                                      lines: combined, updated: wallClock()))
+                    lines = combined; draft = drafts; ready = true; contact = key
+                }
+                try memory.storage.book.remember(key, link: link, topic: remote.topic)
+                bookSaved = true; pendingSave = nil; savingUntil = 0
+                notice = "Контакт и переписка сохранены"
+            }
+            if reply { emit(Wire(type: "SAVE_OK", inviteId: id, profile: memory.offer)) }
+        } catch { savingUntil = 0; notice = "Не удалось проверить или записать контакт" }
+    }
+    private var findMine: TimeInterval = 0
+    private var findOther: TimeInterval = 0
+    var findWaiting: Bool { chatId != nil && findMine > clock() }
+    var findAsked: Bool { chatId != nil && findOther > clock() }
+    var findIndex: Int? {
+        guard let chatId, findWaiting, findAsked, !recovering else { return nil }
+        return chatId.utf8.reduce(0) { $0 + Int($1) } % 4
+    }
+    var findTitle: String {
+        if findIndex != nil { return "Скрыть сигнал" }
+        if findWaiting { return "Отменить запрос сигнала" }
+        return findAsked ? "Показать общий цвет" : "Найти друг друга"
+    }
+    func findEachOther() {
+        guard let id = chatId, alive, !recovering else { return }
+        if findWaiting {
+            findMine = 0; findOther = 0
+            emit(Wire(type: "FIND_STOP", inviteId: id))
+        } else {
+            findMine = clock() + 45
+            emit(Wire(type: "FIND", inviteId: id))
+        }
+    }
+    private func socialPacket(_ m: Wire) {
+        guard let id = chatId, id == m.inviteId, alive, !recovering else { return }
+        switch m.type {
+        case "FIND":
+            findOther = clock() + 45
+            if !findWaiting { notice = "Собеседник предлагает показать общий цвет" }
+        case "FIND_STOP":
+            findOther = 0; findMine = 0
+        case "SAVE", "SAVE_OK":
+            guard m.type == "SAVE" || (saving && !bookSaved), let offer = m.profile, offer.extended else { return }
+            if !preauthorized && !saving && !bookSaved {
+                pendingSave = offer; pendingUntilSave = clock() + 75
+                notice = "Собеседник предлагает сохранить контакт и чат"
+            } else { acceptSave(id, offer, reply: m.type == "SAVE") }
+        default: break
+        }
+    }
     @discardableResult private func open(_ id: String) -> Bool {
         guard alive, chatId == nil else { return false }
         if let memory, let contact {
@@ -336,7 +438,7 @@ final class Session {
     var matches: Bool { matchResult?.matched ?? false }
     init(local: Card, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }, wallClock: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 / 60) }, expectedRemote: Card? = nil, memory: RememberPeer? = nil, invites: InviteGate = InviteGate(), searchIsLive: @escaping () -> Bool = { true }, output: @escaping (Data) -> Void) {
         self.searchIsLive = searchIsLive
-        self.memory = memory; self.invites = invites
+        self.memory = memory; self.preauthorized = memory != nil; self.invites = invites
         self.expectedRemote = expectedRemote; self.local = local; self.clock = clock; self.wallClock = wallClock; self.output = output
     }
     private func emit(_ wire: Wire) {
@@ -352,6 +454,7 @@ final class Session {
         queued.removeAll(); awaitingAckSince.removeAll()
         captureBLECompletion = nil; bleWriteProgress = nil
         pending.removeAll(); retryAt.removeAll(); retries.removeAll(); cardPacket = nil; invitation = nil; earlyInvite = nil
+        pendingSave = nil; savingUntil = 0; findMine = 0; findOther = 0
         alive = false; chatId = nil; incoming = nil; outgoing = nil; notice = "Связь закрыта"
         for i in lines.indices where lines[i].outgoing && lines[i].status != "Доставлено" { lines[i].status = "Нет подтверждения — связь закрыта" }
         if ready { save() }
@@ -359,6 +462,11 @@ final class Session {
     func tick() {
         guard alive else { return }
         if dirty { save() }
+        if pendingUntilSave <= clock() { pendingSave = nil }
+        if !recovering, saving, saveTries < 3, clock() >= saveRetry, let chatId { sendSave(chatId) }
+        if savingUntil > 0, clock() >= savingUntil {
+            savingUntil = 0; notice = "Нет подтверждения сохранения. Повторите в открытом чате"
+        }
         if chatId == nil && !active {
             earlyInvite = nil; incoming = nil; outgoing = nil; pendingUntil = 0
             notice = "Поиск истёк. Остановите и начните заново"
@@ -451,6 +559,7 @@ final class Session {
                     receiveInvitation(earlyInvite.id, until: earlyInvite.until)
                 }
             }
+        case "SAVE", "SAVE_OK", "FIND", "FIND_STOP": socialPacket(m)
         case "INVITE":
             if let id = m.inviteId, !id.isEmpty, id.utf16.count <= 64 {
                 let remaining = m.remainingMs ?? 120_000

@@ -456,14 +456,14 @@ struct RequestReviewView: View {
         VStack(spacing: 8) {
             if !error.isEmpty { Text(error).font(.footnote.weight(.medium)).foregroundColor(.red) }
             if step == 2 {
-                Text(model.backgroundEnabled
+                Text(model.byRadius ? model.radiusConsent : model.backgroundEnabled
                     ? "Только Bluetooth · До 15 минут люди рядом видят запрос и могут оценить расстояние даже при блокировке. Стоп на радаре завершит поиск. Сверка кода и чат — только на экране, по взаимному согласию."
                     : "До 15 минут люди рядом смогут видеть запрос и оценивать расстояние по Bluetooth. При сворачивании поиск остановится. Чат откроется по взаимному согласию.")
                     .font(.footnote).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button(action: advance) {
-                Label(step == 2 ? "Подтвердить и искать" : "Далее",
+                Label(step == 2 ? (model.byRadius ? "Разрешить и искать" : "Подтвердить и искать") : "Далее",
                       systemImage: step == 2 ? "dot.radiowaves.left.and.right" : "arrow.right")
             }
             .buttonStyle(HunterAction())

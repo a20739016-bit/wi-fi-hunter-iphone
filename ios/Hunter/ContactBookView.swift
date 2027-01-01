@@ -26,7 +26,7 @@ struct SavedContactHint: View {
     let peer: String
     @State private var saved = false
     var body: some View {
-        Text(saved ? "Контакт сохранён. Откройте «Чаты» → «Записная книга»." :
+        Text(saved ? "Контакт сохранён. Откройте «Контакты» внизу экрана." :
             "Локальный чат сохранён. Для интернет-обмена нужны совместимые версии приложения на обоих устройствах.")
             .font(.footnote).foregroundColor(saved ? HunterStyle.cyan : HunterStyle.muted)
             .onAppear { saved = (try? storage.book.find(peer)) != nil }
@@ -46,16 +46,16 @@ struct BookProfileSettings: View {
                     get: { model.profileNickname },
                     set: { if $0.utf16.count <= 32 { model.profileNickname = $0 } }
                 )).textFieldStyle(.roundedBorder).autocorrectionDisabled()
-                Text("После сверки кода собеседник получит ваш псевдоним и постоянный открытый ключ. Контакт сохранится после принятия приглашения в чат, если оба включили эту опцию. При проверке двух телефонов контакты не сохраняются.")
+                Text("После взаимного согласия на подключение собеседник получит ваш псевдоним и постоянный открытый ключ. Контакт сохранится после принятия приглашения в чат, если оба включили эту опцию. При проверке двух телефонов контакты не сохраняются.")
                     .font(.footnote).foregroundColor(HunterStyle.muted)
             } else {
-                Text("Чтобы сохранить друг друга, включите эту опцию на обоих телефонах до подключения.")
+                Text("Сохранить друг друга можно и позже кнопкой «Добавить в контакты» в открытом чате.")
                     .font(.footnote).foregroundColor(HunterStyle.muted)
             }
             DisclosureGroup("История встреч") {
                 Toggle("Сохранять найденные карточки на 30 дней", isOn: $model.keepEncounterHistory)
                     .tint(HunterStyle.teal).padding(.top, 6)
-                Text("Только на этом устройстве, без координат. Очистить можно в «Чаты» → «Записная книга» → «Встречи».")
+                Text("Только на этом устройстве, без координат. Очистить можно в «Контакты» → «Встречи».")
                     .font(.footnote).foregroundColor(HunterStyle.muted)
             }.font(.subheadline)
         }.padding(12)
@@ -142,7 +142,7 @@ struct ContactBookView: View {
             if filteredContacts.isEmpty {
                 if contacts.isEmpty {
                     Label("Как сохранить контакт", systemImage: "person.crop.circle.badge.plus").font(.headline)
-                    Text("Перед обычным поиском оба включите «Сохранять контакт и чат» на радаре. Сверьте коды, подключитесь и примите приглашение в чат.")
+                    Text("В открытом чате нажмите «Добавить в контакты». Когда собеседник согласится, здесь появятся его карточка и возможность написать ему через интернет.")
                         .font(.subheadline).foregroundColor(HunterStyle.muted)
                 } else { Text("Нет контактов по этому запросу") }
             }
@@ -154,6 +154,9 @@ struct ContactBookView: View {
                             .frame(width: 44, height: 44).background(HunterStyle.shine, in: Circle())
                         VStack(alignment: .leading, spacing: 5) {
                             Text(contact.name).font(.headline)
+                            if model.isNearby(contact.peer) {
+                                Label("Снова рядом · Bluetooth", systemImage: "wave.3.right").font(.caption.bold()).foregroundColor(HunterStyle.cyan)
+                            }
                             Text(contact.topic).font(.subheadline).lineLimit(2)
                             Text(bookDate(contact.at)).font(.caption).foregroundColor(HunterStyle.muted)
                             if let place = contact.place(outgoing: false) {

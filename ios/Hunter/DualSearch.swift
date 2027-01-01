@@ -104,6 +104,9 @@ struct DashboardSnapshot {
             }
         }
         ranked.sort { a, b in
+            if a.person.selectedOnline != b.person.selectedOnline { return a.person.selectedOnline }
+            if a.person.wantsChat != b.person.wantsChat { return a.person.wantsChat }
+            if let x = a.person.radiusMeters, let y = b.person.radiusMeters, x != y { return x < y }
             if a.db != b.db { return a.db > b.db }
             return a.info.percent > b.info.percent
         }

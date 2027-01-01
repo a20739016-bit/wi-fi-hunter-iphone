@@ -150,8 +150,8 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var accent: Color { scheme == .dark ? mint : lagoon }
-    private let tabs = ["Радар","Люди","Чаты","Ещё"]
-    private let icons = ["dot.radiowaves.left.and.right","person.2","bubble.left.and.bubble.right","slider.horizontal.3"]
+    private let tabs = ["Радар","Люди","Чаты","Контакты","Ещё"]
+    private let icons = ["dot.radiowaves.left.and.right","person.2","bubble.left.and.bubble.right","person.crop.rectangle.stack","slider.horizontal.3"]
     private func metric(_ title: String, _ value: Int, _ color: Color) -> some View {
         VStack(spacing:3) {
             Text(String(value)).font(.system(size:23,weight:.bold,design:.rounded)).monospacedDigit()
@@ -286,6 +286,32 @@ struct ContentView: View {
             }
         }
     }
+    private var radiusChoice: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Toggle(isOn: $model.internet) {
+                Label("Интернет · поиск до 10 км", systemImage: "globe.europe.africa.fill")
+                    .font(.subheadline.bold()).foregroundColor(accent)
+            }.tint(lagoon)
+            if model.internet {
+                Picker("Радиус", selection: $model.radius) {
+                    ForEach(RadiusExchange.radii, id: \.self) { meters in
+                        Text(RadiusExchange.label(meters)).tag(meters)
+                    }
+                }.pickerStyle(.segmented)
+                Text("Оба включают интернет-поиск. Действует меньший радиус. Геопозиция запрашивается один раз. Встречи можно отключить в «Контактах».")
+                    .font(.footnote).foregroundColor(HunterStyle.muted)
+            } else if model.bluetoothOnly {
+                Toggle("Узнавать знакомых по Bluetooth", isOn: $model.recognizeContacts)
+                    .font(.subheadline).tint(lagoon)
+                if model.recognizeContacts {
+                    Text("Если оба включили, отмечаем до 64 недавних контактов. Имя остаётся на вашем телефоне.")
+                        .font(.footnote).foregroundColor(HunterStyle.muted)
+                }
+            }
+        }
+        .padding(12)
+        .background(HunterStyle.sky.opacity(0.09), in: RoundedRectangle(cornerRadius: 16))
+    }
     private var transportChoice: some View {
         VStack(alignment: .leading, spacing: 5) {
             Toggle("Только Bluetooth", isOn: $model.bluetoothOnly)
@@ -357,16 +383,18 @@ struct ContentView: View {
                 TextField("Напишите запрос или выберите тему", text:$model.topic,axis:.vertical)
                     .lineLimit(1...4).font(.subheadline)
             }.padding(14).background(ocean.opacity(0.7),in:RoundedRectangle(cornerRadius:14))
+            radiusChoice
             BookProfileSettings(model: model)
             if let card = model.confirmedCard {
                 Label("Запрос подтверждён",systemImage:"checkmark.circle.fill").foregroundColor(accent)
                 Text(card.topic).font(.subheadline)
                 Button("Изменить условия") { model.prepareReview() }
-                Toggle("Разрешаю людям рядом видеть запрос и оценивать расстояние по Bluetooth",isOn:$model.publicDisclosure)
+                Toggle(model.internet ? model.radiusConsent : "Разрешаю людям рядом видеть запрос и оценивать расстояние по Bluetooth",isOn:$model.publicDisclosure)
                 primary("Начать поиск") { model.start() }.disabled(!model.publicDisclosure)
             } else {
                 primary("Проверить запрос · 3 шага") { model.prepareReview() }
             }
+            if !model.internet {
             pairCheck
             if model.needsBluetoothSettings, let settings = URL(string: UIApplication.openSettingsURLString) {
                 Button {
@@ -389,6 +417,7 @@ struct ContentView: View {
             }
             if !model.bluetoothOnly {
                 Text("Поиск и публикация идут одновременно. Условия видны до подключения.").font(.footnote).foregroundColor(.secondary)
+            }
             }
             DisclosureGroup("Сохранённый запрос") {
                 VStack(alignment:.leading,spacing:14) {
@@ -467,8 +496,8 @@ struct ContentView: View {
                             .padding(3).overlay(Circle().stroke(HunterStyle.shine, lineWidth: 1.5))
                             .shadow(color: HunterStyle.sky.opacity(0.22), radius: 8)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(person.title).font(.headline)
-                            Label(spot.info.distance + trend, systemImage: "waveform")
+                            Text(person.displayName).font(.headline)
+                            Label(spot.info.distance + trend, systemImage: person.radiusMeters == nil ? "waveform" : "globe")
                                 .font(.subheadline.weight(.medium)).foregroundColor(trend.isEmpty ? .secondary : accent)
                                 .monospacedDigit()
                         }
@@ -491,7 +520,12 @@ struct ContentView: View {
             }
             .buttonStyle(HunterPress())
             .accessibilityHint("Открыть запрос и условия совпадения")
-            primary("Предложить подключение") {
+            if person.radiusMeters != nil {
+                Text(person.selectedOnline ? "Приглашение отправлено. Ждём ответа." :
+                     person.wantsChat ? "Вас приглашают в чат" : "Интернет · точная позиция скрыта")
+                    .font(.footnote.weight(.semibold)).foregroundColor(accent)
+            }
+            primary(person.connectTitle) {
                 model.connectResult(person.id)
                 tab = 0
             }.disabled(!model.canCompare(person.id))
@@ -529,7 +563,7 @@ struct ContentView: View {
                 .font(.headline).frame(maxWidth: .infinity, minHeight: 44)
         }
         if !spots.isEmpty {
-            Text("Расстояние оценивается по уровню Bluetooth. Люди и стены влияют на сигнал. «— м» означает, что замера пока нет. Нажмите на карточку, чтобы сравнить ответы.")
+            Text(model.byRadius ? "Расстояние показано диапазоном от места запуска поиска. Направление условное. Личность не проверена." : "Расстояние оценивается по уровню Bluetooth. Люди и стены влияют на сигнал. «— м» означает, что замера пока нет. Нажмите на карточку, чтобы сравнить ответы.")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }
@@ -601,7 +635,7 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var meeting: some View {
-        if model.connected, model.session?.remote != nil {
+        if !model.byRadius, model.connected, model.session?.remote != nil {
             Panel {
                 if let title = model.meet.autoTitle {
                     RadarAutoStatus(title: title, myMotion: model.meet.myMotion,
@@ -656,10 +690,11 @@ struct ContentView: View {
     }
     private var navigation: some View {
         HStack(spacing:0) {
-            ForEach(0..<4,id:\.self) { i in
-                let selected = tab == i
+            ForEach(0..<5,id:\.self) { i in
+                let selected = showingBook ? i == 3 : tab == i
                 Button {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.78)) { tab = i }
+                    if i == 3 { showingBook = true }
+                    else { withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.78)) { tab = i } }
                 } label: {
                     VStack(spacing:3) {
                         Image(systemName:icons[i]).font(.system(size:20,weight:.medium))
@@ -671,11 +706,11 @@ struct ContentView: View {
                                 }
                             }
                             .overlay(alignment:.topTrailing) {
-                                if i == 2 && model.session?.incoming != nil {
+                                if i == 2 && (model.session?.incoming != nil || model.session?.saveOffered == true || model.session?.findAsked == true) {
                                     Circle().fill(.red).frame(width:9,height:9)
                                 }
                             }
-                        Text(tabs[i]).font(.caption.weight(selected ? .bold : .medium))
+                        Text(tabs[i]).font(.caption.weight(selected ? .bold : .medium)).lineLimit(1).minimumScaleFactor(0.65)
                     }.foregroundColor(selected ? accent : HunterStyle.muted)
                         .frame(maxWidth:.infinity).contentShape(Rectangle())
                 }.buttonStyle(HunterPress()).accessibilityAddTraits(selected ? .isSelected : [])
@@ -758,7 +793,7 @@ struct ContentView: View {
         .onChange(of: radarVisible) { visible in model.meet.setRadarVisible(visible) }
         .onDisappear { model.meet.setRadarVisible(false) }
         .onChange(of: model.verificationCode) { verificationChanged($0) }
-        .onChange(of:model.connected) { connected in if connected { tab = 0 } }
+        .onChange(of:model.connected) { connected in if connected { tab = 0; picked = nil; model.showingResults = false } }
         .onChange(of: model.running) { running in
             tab = 0
             expandedRequest = false

@@ -27,7 +27,8 @@ func radarInfo(_ local: Card, _ p: SearchPerson, _ now: Int64, _ db: Int, _ tren
     }
     let label = time ? "Время" : "Цена"
     let m = roughMeters(db)
-    return RadarInfo(percent: 50 + format + condition, distance: roughLabel(m),
+    let display = p.radiusMeters.map { $0 < 1000 ? "до \($0) м" : "до \($0/1000) км" } ?? roughLabel(m)
+    return RadarInfo(percent: 50 + format + condition, distance: display,
         detail: "Тема и цель 50/50 · Вариант \(format)/25 · \(label) \(condition)/25",
         meters:m, trend:m == nil ? "" : trend)
 }
@@ -89,6 +90,17 @@ struct SearchPerson: Identifiable {
     var card: Card? = nil
     var receivedAt: Int64? = nil
     var preview: PublicPreview? = nil
+    var radiusMeters: Int?
+    var wantsChat = false
+    var selectedOnline = false
+    var knownPeer: String?
+    var knownName: String?
+    var displayName: String { knownName.map { "Снова рядом · " + $0 } ?? title }
+    var connectTitle: String {
+        if radiusMeters == nil { return "Предложить подключение" }
+        if selectedOnline { return "Отменить приглашение" }
+        return wantsChat ? "Принять приглашение в чат" : "Пригласить в чат"
+    }
 }
 final class SearchResults {
     private(set) var people: [SearchPerson] = []
@@ -143,8 +155,24 @@ final class SearchResults {
     func connecting(_ id: String) { guard found(id), let i = people.firstIndex(where: { $0.id == id }) else { return }; people[i].state = "connecting"; people[i].card = nil; people[i].receivedAt = nil }
     func connected(_ id: String) { if let i = people.firstIndex(where: { $0.id == id }) { people[i].state = "connected" } }
     func received(_ id: String, card: Card, now: Int64) { if let i = people.firstIndex(where: { $0.id == id && $0.state == "connected" }) { people[i].card = card; people[i].receivedAt = now } }
-    func lost(_ id: String) { if let i = people.firstIndex(where: { $0.id == id && $0.state == "discovered" }) { people[i].state = "offline" } }
-    func stop() { for i in people.indices { people[i].state = "offline" } }
+    func retainOnline(_ ids: Set<String>) {
+        people.removeAll { $0.state == "discovered" && !ids.contains($0.id) }
+    }
+    func annotate(_ id: String, meters: Int, wants: Bool, selected: Bool) {
+        guard let i = people.firstIndex(where: { $0.id == id }) else { return }
+        people[i].radiusMeters = meters; people[i].wantsChat = wants; people[i].selectedOnline = selected
+    }
+    func familiar(_ id: String, peer: String?, name: String?) {
+        guard let i = people.firstIndex(where: { $0.id == id && $0.state != "offline" }) else { return }
+        people[i].knownPeer = peer; people[i].knownName = name
+    }
+    func lost(_ id: String) { familiar(id, peer: nil, name: nil); if let i = people.firstIndex(where: { $0.id == id && $0.state == "discovered" }) { people[i].state = "offline" } }
+    func stop() {
+        for i in people.indices {
+            people[i].state = "offline"; people[i].knownName = nil; people[i].knownPeer = nil
+            people[i].selectedOnline = false; people[i].wantsChat = false
+        }
+    }
     func clear() { people.removeAll(); nextNumber = 1 }
     func stateLabel(_ p: SearchPerson) -> String {
         switch p.state { case "discovered": return "Устройство найдено"; case "connecting": return "Проверка подключения"; case "connected": return p.card == nil ? "Ожидаем запрос" : "На связи"; default: return "Нет активной связи; данные могут устареть" }

@@ -13,7 +13,7 @@ final class NearbyModel: NSObject, ObservableObject {
         return results.people.first { activeResult($0.id) && $0.state == "connected" }
     }
     func beginMeeting(geoEnabled:Bool=false) {
-        guard connected, session?.remote != nil, counterpart != nil, !geoEnabled || street == nil else { return }
+        guard !byRadius, connected, session?.remote != nil, counterpart != nil, !geoEnabled || street == nil else { return }
         meet.begin(geoEnabled: geoEnabled, street: street != nil)
     }
     let diagnostics = DiscoveryDiagnostics()
@@ -46,16 +46,197 @@ final class NearbyModel: NSObject, ObservableObject {
                 "Режим последнего поиска: " + searchMode,
                 "Время UTC: " + ISO8601DateFormatter().string(from: Date())].joined(separator: "\n")
     }
+    @Published var internet = false {
+        didSet { if !running && oldValue != internet { publicDisclosure = false } }
+    }
+    @Published var radius = 1000 {
+        didSet { if !running && oldValue != radius { publicDisclosure = false } }
+    }
+    @Published var recognizeContacts = false
+    var byRadius: Bool { internet && !checkingPair }
+    var radiusText: String { RadiusExchange.label(radius) }
+    var radiusConsent: String {
+        "Интернет · до \(radiusText). Передать серверу один раз округлённую геопозицию и запрос на срок до 15 минут. Подходящие участники увидят условия и диапазон расстояния. Стоп или сворачивание завершат поиск."
+    }
+    private var locator: RadiusLocation?
+    private var onlineSearch: RadiusExchange?
+    private var onlineAutoInvite = false
+    private var onlineChatShown = false
+    private var onlineNetwork = true
+    private var choiceTime: TimeInterval = 0
+    private var knownContacts: [String:String] = [:]
+    private func startRadius(_ run: DualSearch) {
+        let once = RadiusLocation()
+        locator = once
+        onlineNetwork = true
+        onlineAutoInvite = false
+        onlineChatShown = false
+        diagnostics.record(.starting)
+        status = "Интернет · до \(radiusText). Определяем место один раз…"
+        once.start(radius: radius, success: { [weak self, weak once, weak run] lat, lon in
+            guard let self, let run, let once, self.radio === run, self.locator === once,
+                  self.running, !self.inBackground, self.byRadius else { return }
+            self.locator = nil
+            guard self.hasLivePublication else { self.fail("Подтвердите запрос ещё раз."); return }
+            let net = RadiusExchange(publication: self.publicData, latE4: lat, lonE4: lon, radius: self.radius)
+            self.onlineSearch = net
+            self.listen(net, run)
+        }, fail: { [weak self, weak run] reason in
+            if let self, let run, self.radio === run { self.fail(reason) }
+        })
+    }
+    private func listen(_ net: RadiusExchange, _ run: DualSearch) {
+        status = "Подключаем поиск через интернет…"
+        net.onNetwork = { [weak self, weak net] ok in
+            guard let self, let net, self.onlineSearch === net else { return }
+            self.onlineNetwork = ok
+            self.status = ok ? "Поиск восстановлен" : "Связь с поиском потеряна. Повторяем…"
+        }
+        net.onFailure = { [weak self, weak net] reason in
+            if let self, let net, self.onlineSearch === net { self.fail(reason) }
+        }
+        net.onCards = { [weak self, weak net, weak run] cards in
+            guard let self, let net, let run, self.radio === run, self.onlineSearch === net, self.peer == nil else { return }
+            self.receiveOnline(cards, net, run)
+        }
+        net.onPair = { [weak self, weak net, weak run] match in
+            guard let self, let net, let run, self.radio === run, self.onlineSearch === net, self.peer == nil,
+                  self.hasLivePublication, self.discoveryWait.active, !self.inBackground,
+                  let approval = self.consent, approval.canEstablish(),
+                  let preview = PublicPreview.decode(match.data, now: Int64(Date().timeIntervalSince1970 / 60)),
+                  preview == approval.preview, self.canCompare(match.id) else { return false }
+            self.peer = match.id; self.results.connecting(match.id)
+            for person in self.results.people where person.id != match.id { self.results.lost(person.id) }
+            self.status = "Оба согласны. Открываем защищённый канал…"
+            self.onlineAutoInvite = true
+            return true
+        }
+        net.onConnected = { [weak self, weak net] id, link in
+            guard let self, let net, self.onlineSearch === net, self.peer == id else { return }
+            self.streetRoute = id; self.streetLinks[id] = link
+            self.establish(id)
+        }
+        net.onData = { [weak self, weak net] data in
+            if let self, let net, self.onlineSearch === net, self.connected { self.acceptData(data) }
+        }
+        net.start()
+    }
+    private func receiveOnline(_ cards: [RadiusCard], _ net: RadiusExchange, _ run: DualSearch) {
+        if !run.ready {
+            run.started(.publication); run.started(.discovery)
+            diagnostics.record(.published); diagnostics.record(.scanning); diagnostics.record(.active)
+            discoverySince = elapsed
+        }
+        let expiredChoice = consent != nil && net.selected == nil
+        if expiredChoice { consent?.reject(); consent = nil }
+        let now = Int64(Date().timeIntervalSince1970 / 60)
+        let valid = cards.filter { row in
+            guard let preview = PublicPreview.decode(row.data, now: now), preview.nonce != run.nonce else { return false }
+            return local.matching(preview.card, nowMinutes: now).matched
+        }
+        let ids = Set(valid.map(\.id))
+        knownEndpoints = knownEndpoints.filter { ids.contains($0.key) }
+        results.retainOnline(ids)
+        for row in valid {
+            if knownEndpoints[row.id] == nil { recordPreview(row.id, row.data) }
+            results.annotate(row.id, meters: row.meters, wants: row.wants, selected: row.id == net.selected)
+        }
+        if expiredChoice { status = "Приглашение больше не действует. Поиск продолжается." }
+        else if net.selected != nil { status = "Приглашение отправлено. Ждём взаимного согласия." }
+        else if valid.contains(where: { $0.wants }) { status = "Есть приглашение. Откройте карточку, чтобы ответить." }
+        else { status = "Интернет · до \(radiusText). Ищем людей с подходящими условиями." }
+        objectWillChange.send()
+    }
+    private func selectOnline(_ id: String, _ net: RadiusExchange) {
+        guard canCompare(id), let row = net.cards.first(where: { $0.id == id }) else { return }
+        if net.selected == id {
+            net.cancelChoice(); consent?.reject(); consent = nil
+            results.annotate(id, meters: row.meters, wants: row.wants, selected: false)
+            status = "Приглашение отменено. Поиск продолжается."
+            return
+        }
+        guard onlineNetwork, net.selected == nil else {
+            status = onlineNetwork ? "Сначала отмените текущее приглашение" : "Ждём сеть"
+            return
+        }
+        guard let preview = results.people.first(where: { $0.id == id })?.preview else { return }
+        let approval = ConnectionConsent(local: local, preview: preview)
+        guard approval.approve() else { return }
+        net.choose(id)
+        guard net.selected == id else { return }
+        consent = approval
+        choiceTime = ProcessInfo.processInfo.systemUptime
+        diagnostics.record(.connecting)
+        results.annotate(id, meters: row.meters, wants: row.wants, selected: true)
+        showingResults = false
+        status = "Приглашение отправлено. Ждём взаимного согласия."
+    }
+    private func tickOnline() {
+        guard let net = onlineSearch else { return }
+        if !connected { net.channel?.tick() }
+        if !net.paired, let id = net.selected, ProcessInfo.processInfo.systemUptime - choiceTime >= 120 {
+            net.cancelChoice(); consent?.reject(); consent = nil
+            if let row = net.cards.first(where: { $0.id == id }) {
+                results.annotate(id, meters: row.meters, wants: row.wants, selected: false)
+            }
+            status = "Приглашение истекло. Поиск продолжается."
+        }
+        guard connected, net.paired, let session, session.remote != nil, session.matches,
+              UIApplication.shared.applicationState == .active else { return }
+        if onlineAutoInvite {
+            if net.initiator && session.canInvite { onlineAutoInvite = false; session.invite() }
+            else if !net.initiator && session.incoming != nil { onlineAutoInvite = false; session.respond(true) }
+        }
+        if session.chatId != nil && !onlineChatShown && !showingResults {
+            onlineChatShown = true
+            showingChat = true
+        }
+    }
+    func saveFromChat() {
+        guard let session, let run = radio, let consent, connected, !checkingPair else { return }
+        session.saveContact {
+            let name = profileNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+            return try RememberPeer.make(storage: storage, mine: run.nonce, theirs: consent.preview.nonce,
+                                         name: name.isEmpty ? "Участник" : name)
+        }
+        bookChanged()
+        objectWillChange.send()
+    }
+    func isNearby(_ key: String) -> Bool {
+        running && street != nil && results.people.contains { $0.knownPeer == key && $0.state != "offline" }
+    }
+    private func refreshKnown(_ id: String) {
+        guard let key = knownContacts[id] else { return }
+        if let item = try? storage.book.find(key) {
+            results.familiar(id, peer: key, name: item.name)
+        } else {
+            knownContacts.removeValue(forKey: id)
+            results.familiar(id, peer: nil, name: nil)
+        }
+    }
+    private func recognizePeer(_ id: String, _ link: StreetLink, _ preview: PublicPreview) {
+        guard recognizeContacts, !checkingPair, let run = radio,
+              (run.nonce & 0xffffff) == 0x575936, (preview.nonce & 0xffffff) == 0x575936 else { return }
+        link.onKnown = { [weak self, weak link] key in
+            guard let self, let link, self.streetLinks[id] === link, self.running, self.recognizeContacts else { return }
+            self.knownContacts[id] = key
+            self.refreshKnown(id)
+            self.objectWillChange.send()
+        }
+        let contacts = (try? storage.book.contacts()) ?? []
+        link.recognize(contacts.prefix(64).map { ($0.peer, $0.secret) })
+    }
     @Published var bluetoothOnly = true {
         didSet { if !running && oldValue != bluetoothOnly { publicDisclosure = false } }
     }
     @Published var backgroundSearch = true {
         didSet { if !running && oldValue != backgroundSearch { publicDisclosure = false } }
     }
-    var backgroundEnabled: Bool { bluetoothOnly && backgroundSearch }
+    var backgroundEnabled: Bool { !byRadius && bluetoothOnly && backgroundSearch }
     @Published private(set) var checkingPair = false
     private var searchMode = "не запускался"
     var waitingHint: String {
+        if byRadius { return "На обоих телефонах включите поиск через интернет и оставьте приложение открытым. Учитывается меньший радиус." }
         if checkingPair && street != nil {
             if let progress = diagnostics.pairProgress { return progress }
             if discoverySince.isFinite && elapsed - discoverySince >= 15 {
@@ -120,7 +301,10 @@ final class NearbyModel: NSObject, ObservableObject {
     }
     @Published private(set) var bookRevision = 0
     @Published private(set) var encounterWarning = ""
-    func bookChanged() { bookRevision &+= 1 }
+    func bookChanged() {
+        bookRevision &+= 1
+        for id in Array(knownContacts.keys) { refreshKnown(id) }
+    }
     private func recordEncounter(_ preview: PublicPreview) {
         guard keepEncounterHistory, !checkingPair else { return }
         do {
@@ -139,6 +323,7 @@ final class NearbyModel: NSObject, ObservableObject {
             status = "Не удалось скрыть карточку"; return
         }
         knownEndpoints = knownEndpoints.filter { id,_ in results.people.contains(where: { $0.id == id }) }
+        onlineSearch?.skip(person.id)
         if street != nil { forgetStreet(person.id) }
         if let reason {
             lastReport = reason + " · " + Date().description + " · публикация " + String(preview.nonce)
@@ -215,7 +400,7 @@ final class NearbyModel: NSObject, ObservableObject {
         withinSearchWindow && radio?.available == true && peer == nil && !connected && verify == nil
     }
     var offerRefresh: Bool {
-        guard canScan, discoveryWait.active, ready, elapsed - discoverySince >= 30 else { return false }
+        guard !byRadius, canScan, discoveryWait.active, ready, elapsed - discoverySince >= 30 else { return false }
         let now = Int64(Date().timeIntervalSince1970 / 60)
         return !results.people.contains { $0.state == "discovered" && $0.preview?.fresh(now) == true }
     }
@@ -263,6 +448,7 @@ final class NearbyModel: NSObject, ObservableObject {
             results.canRequest(id, local: local, now: Int64(Date().timeIntervalSince1970 / 60))
     }
     func connectResult(_ id: String) {
+        if let net = onlineSearch { selectOnline(id, net); return }
         if street != nil {
             guard canCompare(id), let link = streetLinks[id] else { return }
             selectStreet(id, link, incoming: false)
@@ -320,13 +506,14 @@ final class NearbyModel: NSObject, ObservableObject {
         }
         meet.changed = { [weak self] in self?.objectWillChange.send() }
         meet.send = { [weak self] data in
-            guard let self, self.connected, self.session?.remote != nil else { return }
+            guard let self, !self.byRadius, self.connected, self.session?.remote != nil else { return }
             self.transmit(data)
         }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             if self.running && self.session?.chatId == nil && !self.withinSearchWindow { self.fail("Поиск истёк. Запустите заново"); return }
             self.session?.tick()
+            self.tickOnline()
             if self.connected && self.session?.recovering != true { self.meet.tick() }
             if self.running && !self.connected && PublicPreview.decode(self.publicData, now: Int64(Date().timeIntervalSince1970 / 60)) == nil { self.fail("Срок публичной карточки истёк. Запустите поиск заново"); return }
             if self.peer != nil && !self.connected && self.consent?.valid() != true { self.fail("Срок карточки или ожидания согласия истёк"); return }
@@ -364,7 +551,8 @@ final class NearbyModel: NSObject, ObservableObject {
 
     private func beginSearch(pairCheck: Bool) {
         guard !running else { return }
-        let useBluetooth = pairCheck || bluetoothOnly
+        let useInternet = !pairCheck && internet
+        let useBluetooth = pairCheck || (bluetoothOnly && !useInternet)
         searchMode = pairCheck ? "проверка двух телефонов · автоматический Bluetooth"
                                : (useBluetooth ? "запрос · автоматический Bluetooth" : "запрос Nearby")
         diagnostics.begin(bluetoothOnly: useBluetooth)
@@ -381,7 +569,9 @@ final class NearbyModel: NSObject, ObservableObject {
             status = reason
             return
         }
-        let publication = PublicPreview.create(card, now: now)
+        let generated = Int64.random(in: Int64.min...Int64.max)
+        let nonce = useBluetooth && !pairCheck && recognizeContacts ? ((generated & ~0xffffff) | 0x575936) : generated
+        let publication = PublicPreview.create(card, now: now, nonce: nonce)
         do { publicData = try publication.encode(now: now) }
         catch PublicPreview.Invalid.tooLong { diagnostics.record(.invalidQuery); status = "Карточка не помещается в публикацию. Сократите тему или дополнительные условия"; return }
         catch { diagnostics.record(.invalidQuery); status = "Карточка устарела или некорректна"; return }
@@ -400,6 +590,12 @@ final class NearbyModel: NSObject, ObservableObject {
         publicationEnds = TimeInterval(publication.expiresAt) * 60
         sentMatchAlert = false
         UIApplication.shared.isIdleTimerDisabled = !useBluetooth || pairCheck || !backgroundEnabled
+        if useInternet {
+            searchMode = "интернет · до " + radiusText
+            preparationReport = "Одна позиция при запуске. Координаты скрыты от участников."
+            startRadius(run)
+            return
+        }
         if useBluetooth {
             startStreet(run)
             return
@@ -487,7 +683,7 @@ final class NearbyModel: NSObject, ObservableObject {
         }
     }
     private func checkDiscovery() {
-        guard running, let run = radio, discoveryWait.active, peer == nil, !connected else { return }
+        guard !byRadius, running, let run = radio, discoveryWait.active, peer == nil, !connected else { return }
         guard ProcessInfo.processInfo.systemUptime < searchDeadline,
               Date().timeIntervalSince1970 < publicationEnds,
               PublicPreview.decode(publicData, now: Int64(Date().timeIntervalSince1970 / 60)) != nil else {
@@ -605,6 +801,11 @@ final class NearbyModel: NSObject, ObservableObject {
         if !allowed && running { stop(); status = "Подключение отклонено" }
     }
     func stop() {
+        let closingOnline = byRadius && running
+        locator?.cancel(); locator = nil
+        onlineSearch?.stop(); onlineSearch = nil
+        onlineAutoInvite = false; onlineChatShown = false
+        knownContacts.removeAll()
         deferred.clear()
         clearSearchAlerts()
         inBackground = false
@@ -633,6 +834,7 @@ final class NearbyModel: NSObject, ObservableObject {
         if running { diagnostics.record(.stopped) }
         radio?.stop(); radio = nil
         knownEndpoints.removeAll(); syncResult(); results.stop(); consent?.reject(); consent = nil; publicData = Data()
+        if closingOnline { results.clear(); publicDisclosure = false }
         if checkingPair { results.clear(); checkingPair = false }
         let handler = verify; verify = nil; verificationCode = nil; handler?(false)
         running = false; connected = false; showingChat = false; session?.close()
@@ -791,6 +993,7 @@ private extension NearbyModel {
                 self.forgetStreet(id, retry: inspected.retryAfterFreshSignal)
                 return
             }
+            self.recognizePeer(id, link, card)
             let step = routes.preview(id, card.nonce, data, link.supportsSelection, ProcessInfo.processInfo.systemUptime)
             if step == .discard {
                 self.forgetStreet(id, duplicateOf: routes.duplicateOwner(id, card.nonce))
@@ -1071,6 +1274,7 @@ extension NearbyModel: DiscovererDelegate {
         }
         if results.advertised(id, data: context, now: now, local: local) {
             knownEndpoints[id] = endpointID; diagnostics.record(.accepted)
+            refreshKnown(id)
             if let preview = inspected.preview {
                 recordEncounter(preview)
                 let status = local.matching(preview.card, nowMinutes: now).status
@@ -1153,7 +1357,9 @@ extension NearbyModel: ConnectionManagerDelegate {
 
     private func transmit(_ data: Data) {
         guard connected, let peer else { return }
-        if street != nil {
+        if let net = onlineSearch {
+            if net.channel?.sendData(data) != true { status = "Связь с чатом прервалась. Проверьте интернет." }
+        } else if street != nil {
             guard let id = streetRoute, let link = streetLinks[id] else { return }
             if !link.sendData(data) && streetLinks[id] === link {
                 status = "Не удалось передать данные по Bluetooth. Проверьте связь."
@@ -1175,10 +1381,10 @@ extension NearbyModel: ConnectionManagerDelegate {
     private func acceptData(_ data: Data) {
         if data.starts(with:"WHR1|".utf8) {return}
         if data.starts(with:"WHI2|".utf8) || data.starts(with:"WHD2|".utf8) {
-            if session?.remote != nil { meet.receive(data) }
+            if onlineSearch == nil && session?.remote != nil { meet.receive(data) }
             return
         }
-        session?.receive(data); if let reason = session?.fatal { fail(reason); return }; syncResult(); objectWillChange.send()
+        session?.receive(data); if let reason = session?.fatal { fail(reason); return }; syncResult(); tickOnline(); objectWillChange.send()
     }
     func connectionManager(_ connectionManager: ConnectionManager, didReceive stream: InputStream, withID payloadID: PayloadID, from endpointID: EndpointID, cancellationToken token: CancellationToken) { stream.close() }
     func connectionManager(_ connectionManager: ConnectionManager, didStartReceivingResourceWithID payloadID: PayloadID, from endpointID: EndpointID, at localURL: URL, withName name: String, cancellationToken token: CancellationToken) {}

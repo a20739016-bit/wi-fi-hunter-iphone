@@ -38,12 +38,48 @@ struct ConversationView: View {
         }
     }
 
+    private var socialActions: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Button { model.saveFromChat() } label: {
+                    Text(chat.saveTitle).frame(maxWidth: .infinity, minHeight: 34)
+                }.disabled(chat.bookSaved || chat.saving)
+                Button {
+                    chat.findEachOther(); model.objectWillChange.send()
+                } label: {
+                    Text(chat.findTitle).frame(maxWidth: .infinity, minHeight: 34)
+                }
+            }.font(.footnote.weight(.semibold)).buttonStyle(.bordered)
+            if chat.findWaiting || chat.findAsked {
+                Text("Общий цвет на обоих экранах до 45 секунд. Без звука и координат.")
+                    .font(.caption).foregroundColor(HunterStyle.muted)
+            } else if !chat.bookSaved {
+                Text("При добавлении вы делитесь псевдонимом и ключом профиля. Чат сохраняется по взаимному согласию.")
+                    .font(.caption).foregroundColor(HunterStyle.muted)
+            }
+        }.disabled(chat.recovering || !model.connected || model.session !== chat).padding(.horizontal)
+    }
+    private func signal(_ index: Int) -> some View {
+        let colors = [Color(red:0.26,green:0.96,blue:0.76), Color(red:0.28,green:0.78,blue:1),
+                      Color(red:0.76,green:0.68,blue:1), Color(red:1,green:0.71,blue:0.60)]
+        let names = ["●  Мята","◆  Небо","★  Сирень","▲  Персик"]
+        return Button {
+            chat.findEachOther(); model.objectWillChange.send()
+        } label: {
+            VStack(spacing: 20) {
+                Text(names[index]).font(.largeTitle.bold())
+                Text("Нажмите, чтобы скрыть").font(.headline)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .foregroundColor(HunterStyle.night).background(colors[index], in: RoundedRectangle(cornerRadius: 22))
+        }.buttonStyle(.plain).padding(.horizontal)
+    }
     var body: some View {
         NavigationView {
             VStack {
                 Text(chat.recovering ? "Восстанавливаем Bluetooth… Черновик остаётся в чате." : chat.notice)
                     .font(.footnote.weight(.medium)).foregroundColor(HunterStyle.cyan)
                     .multilineTextAlignment(.center).padding(.horizontal)
+                if !model.checkingPair && chat.chatId != nil { socialActions }
                 ScrollViewReader { reader in
                     List(chat.lines) { line in
                         bubble(line).id(line.id)
@@ -55,7 +91,7 @@ struct ConversationView: View {
                     }.onChange(of: chat.lines.count) { _ in
                         if let last = chat.lines.last { reader.scrollTo(last.id, anchor: .bottom) }
                     }
-                }
+                }.overlay { if let index = chat.findIndex { signal(index) } }
                 Text(chat.lines.count >= 500 ? "Лимит чата — 500 сообщений. Новые сообщения недоступны." :
                     "Доставлено означает получение приложением. Прочтение не отслеживается.")
                     .font(.caption).foregroundColor(HunterStyle.muted).padding(.horizontal)

@@ -48,6 +48,32 @@ final class StreetLink {
         return ticket
     }
 
+    // Bind recognition to both fresh keys and the sender's role. Nothing
+    // identifying a saved contact appears in the BLE advertisement.
+    var onKnown: (String) -> Void = { _ in }
+    private var known: [Data: String] = [:]
+    private var recognitionSent = false
+    private var recognitionReceived = false
+    func recognize(_ secrets: [(String, String)]) {
+        guard phase == .preview, !recognitionSent, resumeTranscript.count == 32 else { return }
+        recognitionSent = true
+        var tags: [Data] = []
+        for (peer, encoded) in secrets.prefix(64) {
+            guard let raw = Data(base64Encoded: encoded), raw.count == 32 else { continue }
+            let key = SymmetricKey(data: raw)
+            func tag(_ peripheral: Bool) -> Data {
+                let input = Data("Hunter/contacts/v1/".utf8) + Data([peripheral ? 1 : 0]) + resumeTranscript
+                return Data(HMAC<SHA256>.authenticationCode(for: input, using: key).prefix(12))
+            }
+            known[tag(!isPeripheral)] = peer
+            tags.append(tag(isPeripheral))
+        }
+        while tags.count < 16 || tags.count % 16 != 0 {
+            tags.append(Data((0..<12).map { _ in UInt8.random(in: 0...255) }))
+        }
+        tags.shuffle()
+        perform { try seal(11, tags.reduce(Data(), +)) }
+    }
     var onPreview: (Data) -> Void = { _ in }
     var onProposal: () -> Void = {}
     var onEstablished: () -> Void = {}
@@ -220,11 +246,9 @@ final class StreetLink {
                                           sharedInfo: Data(("Hunter-BLE/1/" + label).utf8),
                                           outputByteCount: 32)
         }
+        resumeTranscript = salt
         if resume == nil {
             ticket = Resume(locator: derive("resume-locator-v1"), secret: derive("resume-proof-v1"))
-        } else {
-            // SHA-256 of both fresh HELLO packets, always central first.
-            resumeTranscript = salt
         }
         // These labels are wire constants, independent of the actual device OS.
         // Android = central -> peripheral, iPhone = peripheral -> central.
@@ -284,7 +308,7 @@ final class StreetLink {
             onEstablished()
             return
         }
-        guard kind == 5 || kind == 8 || plain.count == 1 else { throw Failure.invalid }
+        guard kind == 5 || kind == 8 || kind == 11 || plain.count == 1 else { throw Failure.invalid }
         switch kind {
         case 2:
             guard !gotProposal, phase == .preview || phase == .proposed else { throw Failure.invalid }
@@ -302,6 +326,17 @@ final class StreetLink {
         case 5:
             guard phase == .connected, plain.count > 1 else { throw Failure.invalid }
             onData(Data(plain.dropFirst()))
+        case 11:
+            guard recognitionSent, !recognitionReceived, (193...769).contains(plain.count),
+                  (plain.count - 1) % 192 == 0 else { return }
+            recognitionReceived = true
+            for offset in stride(from: 1, to: plain.count, by: 12) {
+                if let peer = known[plain.subdata(in: offset..<(offset + 12))] {
+                    onKnown(peer)
+                    break
+                }
+            }
+            known.removeAll()
         case 7:
             // An Android peer can keep sending heartbeats while the iPhone's
             // timer is suspended. Reply on this authenticated callback only,

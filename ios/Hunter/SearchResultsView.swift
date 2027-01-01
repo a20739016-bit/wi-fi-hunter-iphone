@@ -41,7 +41,7 @@ struct SearchResultsView: View {
                     Section(header: HStack(spacing: 10) {
                         HunterAvatar(kind: HunterStyle.animal(person)).frame(width: 38, height: 38)
                             .padding(2).overlay(Circle().stroke(HunterStyle.shine, lineWidth: 1.5))
-                        Text(person.title).font(.headline).textCase(nil)
+                        Text(person.displayName).font(.headline).textCase(nil)
                     }) { result(person).listRowBackground(HunterStyle.panel) }
                 }
                 if model.running {
@@ -50,7 +50,7 @@ struct SearchResultsView: View {
                     Button("Начать поиск") { model.start() }
                 }
             }.scrollContentBackground(.hidden).background(HunterBackdrop())
-            .navigationTitle(focus?.title ?? "Результаты · \(model.results.people.count)/50")
+            .navigationTitle(focus?.displayName ?? "Результаты · \(model.results.people.count)/50")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("На главную") { dismiss() } } }
         }
     }
@@ -61,7 +61,7 @@ struct SearchResultsView: View {
                     .font(.headline).foregroundColor(HunterStyle.cyan)
                 Text(info.detail).font(.subheadline)
                 let change = info.meters == nil || info.trend.isEmpty ? "" : " · " + info.trend
-                Label(info.distance + change + " · оценка по Bluetooth", systemImage: "antenna.radiowaves.left.and.right")
+                Label(info.distance + change + (model.byRadius ? " · по месту запуска" : " · оценка по Bluetooth"), systemImage: model.byRadius ? "globe" : "antenna.radiowaves.left.and.right")
                     .font(.footnote.weight(.medium)).foregroundColor(.secondary)
             }
             .padding(.vertical, 4)
@@ -90,7 +90,7 @@ struct SearchResultsView: View {
                 }
             }
         }
-        Button("Предложить подключение") { model.connectResult(p.id) }.disabled(!model.canCompare(p.id))
+        Button(p.connectTitle) { model.connectResult(p.id); if model.byRadius { dismiss() } }.disabled(!model.canCompare(p.id))
         Button("Пригласить в чат") { model.inviteResult(p.id) }.disabled(!model.activeResult(p.id) || model.session?.canInvite != true)
         if model.activeResult(p.id), let s = model.session {
             Text(s.recovering ? "Восстанавливаем Bluetooth…" : s.notice)
