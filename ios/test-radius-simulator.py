@@ -92,14 +92,17 @@ def test(work, out, hold):
     state = None
     published = False
     try:
-        print("Booting iPhone 15 iOS", runtime["version"], flush=True)
-        sim("boot", timeout=120)
+        arch = run("uname", "-m")
+        assert arch in ("arm64", "x86_64")
+        print("Building simulator for", arch, flush=True)
         dd = work / "dd-sim"
         sp.run(["xcodebuild", "-quiet", "-project", "NearbyHunter.xcodeproj", "-scheme", "Hunter",
-                "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=" + udid,
+                "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "id=" + udid + ",arch=" + arch,
                 "-derivedDataPath", str(dd), "-jobs", "3", "-skipPackageUpdates", "-clonedSourcePackagesDirPath", str(work / "dd/SourcePackages"),
                 "CODE_SIGN_IDENTITY=-", "ONLY_ACTIVE_ARCH=YES", "COMPILER_INDEX_STORE_ENABLE=NO",
-                "DEBUG_INFORMATION_FORMAT=dwarf", "build"], check=True, timeout=730)
+                "DEBUG_INFORMATION_FORMAT=dwarf", "build"], check=True, timeout=1350)
+        print("Booting iPhone 15 iOS", runtime["version"], flush=True)
+        sim("boot", timeout=120)
         sim("bootstatus", timeout=200)
         sim("install", str(dd / "Build/Products/Debug-iphonesimulator/Hunter.app"))
         state = Path(sim("get_app_container", APP, "data")) / "Documents"
